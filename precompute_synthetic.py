@@ -933,7 +933,7 @@ def precompute_synthetic_artifacts(
                 flush=True,
             )
 
-    target_index_arr = np.asarray(target_doc_indices, dtype=np.int32)
+    target_index_arr = np.array(target_doc_indices, dtype=np.int32)
     valid_target_mask = target_index_arr >= 0
     target_counts = np.bincount(
         target_index_arr[valid_target_mask],
