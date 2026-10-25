@@ -278,7 +278,6 @@ class ZeroRAGNetwork:
             resolve_query_embedding=self.query_lookup.get_by_index,
             num_hash=self.config.catapult_num_hash,
             bucket_capacity=self.config.catapult_bucket_capacity,
-            max_entries=self.config.max_routed_queries,
             seed=self.config.catapult_lsh_seed,
         )
 

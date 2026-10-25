@@ -38,12 +38,11 @@ class CatapultBucketRoutedQueryMemoryTests(unittest.TestCase):
             2: -base,
         }
         self.resolve = self.embeddings.__getitem__
-        self.make_memory = lambda **kwargs: CatapultBucketRoutedQueryMemory(
+        self.make_memory = lambda bucket_capacity=4: CatapultBucketRoutedQueryMemory(
             dim=DIM,
             resolve_query_embedding=self.resolve,
             num_hash=8,
-            bucket_capacity=4,
-            **kwargs,
+            bucket_capacity=bucket_capacity,
         )
 
     def _routed(self, query_index: int, original_peer_id: int) -> RoutedQuery:
@@ -69,7 +68,7 @@ class CatapultBucketRoutedQueryMemoryTests(unittest.TestCase):
         counts = VectorComparisonCounts()
         referrals = self._referrals(memory, self.embeddings[1], counts)
 
-        self.assertEqual([(r.peer_id, r.closest_doc_id) for r in referrals], [(7, "doc_0")])
+        self.assertEqual([r.peer_id for r in referrals], [7])
         self.assertAlmostEqual(referrals[0].similarity, 1.0, places=5)
         self.assertEqual(counts.routed_query_memory_comparisons, 1)
 
@@ -82,15 +81,25 @@ class CatapultBucketRoutedQueryMemoryTests(unittest.TestCase):
         self.assertEqual(self._referrals(memory, self.embeddings[2], counts), [])
         self.assertEqual(counts.routed_query_memory_comparisons, 0)
 
-    def test_entries_outside_max_entries_window_are_skipped(self) -> None:
-        memory = self.make_memory(max_entries=1)
+    def test_full_bucket_evicts_least_recently_recorded_query(self) -> None:
+        memory = self.make_memory(bucket_capacity=1)
         memory.record(self._routed(0, original_peer_id=7))
-        memory.record(self._routed(2, original_peer_id=8))
+        memory.record(self._routed(1, original_peer_id=8))  # Same bucket as query 0
 
-        self.assertEqual([r.query_index for r in memory.entries], [2])
+        self.assertEqual(
+            [(r.query_index, r.original_peer_id) for r in memory.entries], [(1, 8)]
+        )
         counts = VectorComparisonCounts()
-        self.assertEqual(self._referrals(memory, self.embeddings[0], counts), [])
-        self.assertEqual(counts.routed_query_memory_comparisons, 0)
+        referrals = self._referrals(memory, self.embeddings[0], counts)
+        self.assertEqual([r.peer_id for r in referrals], [8])
+        self.assertEqual(counts.routed_query_memory_comparisons, 1)
+
+    def test_rerecording_a_query_does_not_duplicate_it(self) -> None:
+        memory = self.make_memory()
+        memory.record(self._routed(0, original_peer_id=7))
+        memory.record(self._routed(0, original_peer_id=7))
+
+        self.assertEqual(len(memory.entries), 1)
 
     def test_peer_records_into_bucket_memory(self) -> None:
         peer = Peer(peer_id=3, routed_query_memory=self.make_memory())

@@ -578,7 +578,15 @@ def main() -> None:
         ),
     )
     parser.add_argument("--random-seed", type=int, default=42)
-    parser.add_argument("--max-routed-queries", type=int, default=1000)
+    parser.add_argument(
+        "--max-routed-queries",
+        type=int,
+        default=1000,
+        help=(
+            "Routed queries each peer remembers with --routed-query-memory linear. "
+            "catapult_buckets is bounded by 2**num_hash * bucket_capacity instead"
+        ),
+    )
     parser.add_argument(
         "--routed-query-memory",
         choices=("linear", "catapult_buckets"),
