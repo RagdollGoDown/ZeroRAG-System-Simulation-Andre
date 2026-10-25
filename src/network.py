@@ -11,7 +11,13 @@ import numpy as np
 
 from src.dataset import QueryEvent
 from src.metrics import MetricsTracker, QueryLog
-from src.peer import Peer, PeerResponse, Referral, VectorComparisonCounts
+from src.peer import (
+    Peer,
+    PeerResponse,
+    Referral,
+    RoutedQueryMemory,
+    VectorComparisonCounts,
+)
 from src.routing import (
     SearchResult,
     run_best_first_multi_relevant_search,
@@ -40,6 +46,10 @@ class SimulationConfig:
     metrics_window: int = 1000
     random_seed: int = 42
     max_routed_queries: int = 1000
+    routed_query_memory: str = "linear"
+    catapult_num_hash: int = 8
+    catapult_bucket_capacity: int = 40
+    catapult_lsh_seed: int = 42
     max_owned_docs: int = 0
     profile_search: bool = False
     churn_mode: str = "none"
@@ -68,6 +78,8 @@ class SimulationConfig:
             raise ValueError(f"Unsupported retrieval_mode={self.retrieval_mode!r}")
         if not 0.0 <= self.external_acquisition_probability <= 1.0:
             raise ValueError("external_acquisition_probability must be between 0 and 1")
+        if self.routed_query_memory not in {"linear", "catapult_buckets"}:
+            raise ValueError(f"Unsupported routed_query_memory={self.routed_query_memory!r}")
 
 
 @dataclass(frozen=True, slots=True)
@@ -148,6 +160,7 @@ class ZeroRAGNetwork:
                 max_neighbors=config.max_neighbors,
                 max_routed_queries=config.max_routed_queries,
                 max_owned_docs=config.max_owned_docs,
+                routed_query_memory=self._new_routed_query_memory(),
             )
             if (
                 self.PROGRESS_LOG_INTERVAL > 0
@@ -253,6 +266,22 @@ class ZeroRAGNetwork:
             return
         self.incoming_connections[target_peer_id].add(source_peer_id)
 
+    def _new_routed_query_memory(self) -> RoutedQueryMemory | None:
+        """Build a peer's routed-query memory; ``None`` selects Peer's linear default."""
+
+        if self.config.routed_query_memory != "catapult_buckets":
+            return None
+        from src.catapult_routing_memory import CatapultBucketRoutedQueryMemory
+
+        return CatapultBucketRoutedQueryMemory(
+            dim=int(self.query_lookup.embeddings.shape[1]),
+            resolve_query_embedding=self.query_lookup.get_by_index,
+            num_hash=self.config.catapult_num_hash,
+            bucket_capacity=self.config.catapult_bucket_capacity,
+            max_entries=self.config.max_routed_queries,
+            seed=self.config.catapult_lsh_seed,
+        )
+
     def add_peer(self, peer_id: int) -> Peer:
         peer = self.peers.get(peer_id)
         if peer is None:
@@ -261,6 +290,7 @@ class ZeroRAGNetwork:
                 max_neighbors=self.config.max_neighbors,
                 max_routed_queries=self.config.max_routed_queries,
                 max_owned_docs=self.config.max_owned_docs,
+                routed_query_memory=self._new_routed_query_memory(),
             )
             self.peers[peer_id] = peer
         self.active_peer_ids.add(peer_id)

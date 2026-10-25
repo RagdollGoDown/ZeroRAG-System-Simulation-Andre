@@ -580,6 +580,33 @@ def main() -> None:
     parser.add_argument("--random-seed", type=int, default=42)
     parser.add_argument("--max-routed-queries", type=int, default=1000)
     parser.add_argument(
+        "--routed-query-memory",
+        choices=("linear", "catapult_buckets"),
+        default="linear",
+        help=(
+            "How peers look up remembered routed queries: exact scan ('linear') "
+            "or Catapult LSH buckets ('catapult_buckets', needs catapultpy)"
+        ),
+    )
+    parser.add_argument(
+        "--catapult-num-hash",
+        type=int,
+        default=8,
+        help="LSH bits for catapult_buckets (2**n buckets per peer)",
+    )
+    parser.add_argument(
+        "--catapult-bucket-capacity",
+        type=int,
+        default=40,
+        help="Routed queries kept per bucket (LRU) for catapult_buckets",
+    )
+    parser.add_argument(
+        "--catapult-lsh-seed",
+        type=int,
+        default=42,
+        help="Seed for the catapult_buckets LSH hyperplanes",
+    )
+    parser.add_argument(
         "--routing-mode",
         choices=("semantic_query_memory", "replica_only"),
         default="semantic_query_memory",
@@ -948,6 +975,10 @@ def main() -> None:
         metrics_window=args.metrics_window,
         random_seed=args.random_seed,
         max_routed_queries=args.max_routed_queries,
+        routed_query_memory=args.routed_query_memory,
+        catapult_num_hash=args.catapult_num_hash,
+        catapult_bucket_capacity=args.catapult_bucket_capacity,
+        catapult_lsh_seed=args.catapult_lsh_seed,
         routing_mode=args.routing_mode,
         topology_mode=args.topology_mode,
         selection_mode=args.selection_mode,
@@ -1134,6 +1165,10 @@ def main() -> None:
             "metrics_window": config.metrics_window,
             "random_seed": config.random_seed,
             "max_routed_queries": config.max_routed_queries,
+            "routed_query_memory": config.routed_query_memory,
+            "catapult_num_hash": config.catapult_num_hash,
+            "catapult_bucket_capacity": config.catapult_bucket_capacity,
+            "catapult_lsh_seed": config.catapult_lsh_seed,
             "max_owned_docs": config.max_owned_docs,
             "profile_search": config.profile_search,
             "churn_mode": config.churn_mode,
