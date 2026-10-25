@@ -7,8 +7,36 @@ from typing import Callable, Protocol
 import numpy as np
 
 
+class DocumentIndex(Protocol):
+    """Per-peer store of owned document vectors that answers nearest-document lookups.
+
+    Implementations (exact scan, proximity graph, ...) must add every vector
+    comparison a lookup performs to
+    ``comparison_counts.neighbor_doc_vector_comparisons``.
+    """
+
+    size: int
+
+    def upsert(self, doc_id: str, embedding: np.ndarray) -> None: ...
+
+    def remove(self, doc_id: str) -> None: ...
+
+    def clear(self) -> None: ...
+
+    def best_referral(
+        self,
+        *,
+        peer_id: int,
+        query_embedding: np.ndarray,
+        source: str,
+        comparison_counts: VectorComparisonCounts | None = None,
+    ) -> Referral | None: ...
+
+
 @dataclass(slots=True)
 class DocumentCatalog:
+    """Exact-scan ``DocumentIndex`` over a dense, growable vector matrix."""
+
     doc_ids: list[str] = field(default_factory=list)
     row_by_doc_id: dict[str, int] = field(default_factory=dict)
     vectors: np.ndarray = field(default_factory=lambda: np.zeros((0, 0), dtype=np.float32))
@@ -28,7 +56,16 @@ class DocumentCatalog:
         self.vectors[row_idx] = vector
         self.size += 1
 
-    def best_referral(self, *, peer_id: int, query_embedding: np.ndarray, source: str) -> Referral | None:
+    def best_referral(
+        self,
+        *,
+        peer_id: int,
+        query_embedding: np.ndarray,
+        source: str,
+        comparison_counts: VectorComparisonCounts | None = None,
+    ) -> Referral | None:
+        if comparison_counts is not None:
+            comparison_counts.neighbor_doc_vector_comparisons += self.size
         if self.size == 0:
             return None
         similarities = self.vectors[: self.size] @ query_embedding
@@ -53,6 +90,12 @@ class DocumentCatalog:
             self.row_by_doc_id[last_doc_id] = row_idx
         self.doc_ids.pop()
         self.size -= 1
+
+    def clear(self) -> None:
+        self.doc_ids.clear()
+        self.row_by_doc_id.clear()
+        self.vectors = np.zeros((0, 0), dtype=np.float32)
+        self.size = 0
 
     def _ensure_capacity(self, embedding_dim: int) -> None:
         if self.vectors.size == 0:
@@ -194,7 +237,7 @@ class Peer:
     max_routed_queries: int = 1000
     max_owned_docs: int = 0
     owned_docs: dict[str, np.ndarray] = field(default_factory=dict)
-    owned_doc_catalog: DocumentCatalog = field(default_factory=DocumentCatalog)
+    owned_doc_catalog: DocumentIndex = field(default_factory=DocumentCatalog)
     fifo_order: OrderedDict[str, None] = field(default_factory=OrderedDict)
     connections: deque[int] = field(default_factory=deque)
     routed_query_memory: RoutedQueryMemory | None = None
@@ -238,6 +281,17 @@ class Peer:
             return evicted_doc_id
         return None
 
+    def add_owned_doc_id(self, doc_id: str) -> None:
+        """Record ownership without indexing a vector (id-only random-walk probes)."""
+        self.owned_docs[doc_id] = np.empty(0, dtype=np.float32)
+        self.fifo_order[doc_id] = None
+        self.fifo_order.move_to_end(doc_id)
+
+    def clear_owned_docs(self) -> None:
+        self.owned_docs.clear()
+        self.owned_doc_catalog.clear()
+        self.fifo_order.clear()
+
     def add_connection(self, neighbor_id: int) -> int | None:
         if neighbor_id == self.peer_id or neighbor_id in self.connections:
             return None
@@ -261,12 +315,11 @@ class Peer:
         source: str,
         comparison_counts: VectorComparisonCounts | None = None,
     ) -> Referral | None:
-        if comparison_counts is not None:
-            comparison_counts.neighbor_doc_vector_comparisons += self.owned_doc_catalog.size
         return self.owned_doc_catalog.best_referral(
             peer_id=self.peer_id,
             query_embedding=query_embedding,
             source=source,
+            comparison_counts=comparison_counts,
         )
 
     def _best_routed_query_referrals(

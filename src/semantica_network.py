@@ -711,12 +711,7 @@ class SemanticaNetwork:
         """
 
         for peer in self.peers.values():
-            peer.owned_docs.clear()
-            peer.owned_doc_catalog.doc_ids.clear()
-            peer.owned_doc_catalog.row_by_doc_id.clear()
-            peer.owned_doc_catalog.vectors = np.zeros((0, 0), dtype=np.float32)
-            peer.owned_doc_catalog.size = 0
-            peer.fifo_order.clear()
+            peer.clear_owned_docs()
         self.doc_owners = defaultdict(set)
         self.coord.docs_published = 0
         if self._snapshot is not None:

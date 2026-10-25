@@ -368,9 +368,7 @@ class ZeroRAGNetwork:
         replacement_peer = self.add_peer(replacement_peer_id)
         self._invalidate_availability_cache()
         replacement_peer.connections.clear()
-        replacement_peer.owned_docs.clear()
-        replacement_peer.owned_doc_catalog = type(replacement_peer.owned_doc_catalog)()
-        replacement_peer.fifo_order.clear()
+        replacement_peer.clear_owned_docs()
 
         for doc_id, embedding in list(dropped_peer.owned_docs.items()):
             replacement_peer.add_owned_doc(doc_id, embedding)
@@ -412,7 +410,6 @@ class ZeroRAGNetwork:
         seeded_doc_assignments = 0
         missing_doc_ids: set[str] = set()
         id_only_seed = self.config.selection_mode == "random_walk"
-        empty_embedding = np.empty(0, dtype=np.float32)
 
         for peer_id, doc_ids in mapping.items():
             peer = self.peers.get(peer_id)
@@ -426,9 +423,7 @@ class ZeroRAGNetwork:
                 if id_only_seed and peer.max_owned_docs <= 0:
                     # Random-walk probes only inspect owned-doc ids, never doc vectors.
                     # Avoid millions of memmap vector reads for sampled Amazon inventory.
-                    peer.owned_docs[doc_id] = empty_embedding
-                    peer.fifo_order[doc_id] = None
-                    peer.fifo_order.move_to_end(doc_id)
+                    peer.add_owned_doc_id(doc_id)
                 else:
                     peer.add_owned_doc(doc_id, self.doc_lookup.get(doc_id))
                 self.doc_owners[doc_id].add(peer_id)

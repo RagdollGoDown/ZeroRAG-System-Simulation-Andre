@@ -456,6 +456,59 @@ class ReplicaOptimizationTests(unittest.TestCase):
         self.assertEqual(counts.routed_query_memory_comparisons, 3)
         self.assertEqual([routed.query_index for routed in memory.recorded], [4])
 
+    def test_peer_delegates_to_injected_document_index(self) -> None:
+        class StubIndex:
+            def __init__(self) -> None:
+                self.size = 0
+                self.upserted: list[str] = []
+                self.removed: list[str] = []
+
+            def upsert(self, doc_id, embedding) -> None:
+                self.upserted.append(doc_id)
+                self.size += 1
+
+            def remove(self, doc_id) -> None:
+                self.removed.append(doc_id)
+                self.size -= 1
+
+            def clear(self) -> None:
+                self.size = 0
+
+            def best_referral(self, *, peer_id, query_embedding, source, comparison_counts=None):
+                if comparison_counts is not None:
+                    comparison_counts.neighbor_doc_vector_comparisons += 2
+                return Referral(peer_id=peer_id, closest_doc_id="doc_s", similarity=0.5, source=source)
+
+        index = StubIndex()
+        peer = Peer(peer_id=4, max_owned_docs=1, owned_doc_catalog=index)
+        embedding = np.asarray([1.0, 0.0], dtype=np.float32)
+        peer.add_owned_doc("doc_a", embedding)
+        evicted = peer.add_owned_doc("doc_b", embedding)
+        counts = VectorComparisonCounts()
+        referral = peer.best_owned_doc_referral(
+            embedding, source="replica", comparison_counts=counts
+        )
+
+        self.assertEqual(evicted, "doc_a")
+        self.assertEqual((index.upserted, index.removed), (["doc_a", "doc_b"], ["doc_a"]))
+        self.assertEqual((referral.peer_id, referral.closest_doc_id), (4, "doc_s"))
+        self.assertEqual(counts.neighbor_doc_vector_comparisons, 2)
+
+    def test_clear_owned_docs_resets_catalog_to_fresh_state(self) -> None:
+        peer = Peer(peer_id=1)
+        peer.add_owned_doc("doc_a", np.asarray([1.0, 0.0], dtype=np.float32))
+        peer.add_owned_doc_id("doc_b")
+
+        peer.clear_owned_docs()
+
+        fresh = Peer(peer_id=1).owned_doc_catalog
+        catalog = peer.owned_doc_catalog
+        self.assertEqual((peer.owned_docs, list(peer.fifo_order)), ({}, []))
+        self.assertEqual(
+            (catalog.doc_ids, catalog.row_by_doc_id, catalog.size, catalog.vectors.shape),
+            (fresh.doc_ids, fresh.row_by_doc_id, fresh.size, fresh.vectors.shape),
+        )
+
     def test_network_commits_routed_query_memory_only_after_success(self) -> None:
         network = self._make_network(topology_mode="static_initial_connections")
         network.seed_peer_docs({2: ["doc_a"]})
