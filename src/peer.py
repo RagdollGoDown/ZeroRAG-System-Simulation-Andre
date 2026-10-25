@@ -2,7 +2,7 @@ from __future__ import annotations
 
 from collections import OrderedDict, deque
 from dataclasses import dataclass, field
-from typing import Callable
+from typing import Callable, Protocol
 
 import numpy as np
 
@@ -125,6 +125,68 @@ class PeerQueryComputation:
     routed_query: RoutedQuery | None
 
 
+class RoutedQueryMemory(Protocol):
+    """Per-peer store of routed queries that turns a new query into referrals.
+
+    Implementations decide how candidates are found (exact scan, LSH buckets,
+    ...) and must count every vector comparison they perform in
+    ``comparison_counts.routed_query_memory_comparisons``.
+    """
+
+    def referrals(
+        self,
+        query_embedding: np.ndarray,
+        *,
+        similarity_threshold: float,
+        resolve_query_embedding: Callable[[int], np.ndarray],
+        comparison_counts: VectorComparisonCounts | None = None,
+    ) -> list[Referral]: ...
+
+    def record(self, routed_query: RoutedQuery) -> None: ...
+
+
+@dataclass(slots=True)
+class LinearRoutedQueryMemory:
+    """Exact scan over the most recent ``max_entries`` routed queries.
+
+    ``max_entries <= 0`` keeps every routed query.
+    """
+
+    max_entries: int = 1000
+    entries: list[RoutedQuery] = field(default_factory=list)
+
+    def referrals(
+        self,
+        query_embedding: np.ndarray,
+        *,
+        similarity_threshold: float,
+        resolve_query_embedding: Callable[[int], np.ndarray],
+        comparison_counts: VectorComparisonCounts | None = None,
+    ) -> list[Referral]:
+        referrals: list[Referral] = []
+        for routed_query in self.entries:
+            if comparison_counts is not None:
+                comparison_counts.routed_query_memory_comparisons += 1
+            stored_embedding = resolve_query_embedding(routed_query.query_index)
+            similarity = float(np.dot(stored_embedding, query_embedding))
+            if similarity < similarity_threshold:
+                continue
+            referrals.append(
+                Referral(
+                    peer_id=routed_query.original_peer_id,
+                    closest_doc_id=routed_query.clicked_doc_id,
+                    similarity=similarity,
+                    source="routed_query",
+                )
+            )
+        return referrals
+
+    def record(self, routed_query: RoutedQuery) -> None:
+        self.entries.append(routed_query)
+        if self.max_entries > 0 and len(self.entries) > self.max_entries:
+            self.entries = self.entries[-self.max_entries :]
+
+
 @dataclass(slots=True)
 class Peer:
     peer_id: int
@@ -135,11 +197,24 @@ class Peer:
     owned_doc_catalog: DocumentCatalog = field(default_factory=DocumentCatalog)
     fifo_order: OrderedDict[str, None] = field(default_factory=OrderedDict)
     connections: deque[int] = field(default_factory=deque)
-    routed_queries: list[RoutedQuery] = field(default_factory=list)
+    routed_query_memory: RoutedQueryMemory | None = None
     query_counter: int = 0
 
     def __post_init__(self) -> None:
         self.connections = deque(self.connections, maxlen=self.max_neighbors)
+        if self.routed_query_memory is None:
+            self.routed_query_memory = LinearRoutedQueryMemory(
+                max_entries=self.max_routed_queries
+            )
+
+    @property
+    def routed_queries(self) -> list[RoutedQuery]:
+        """Stored routed queries; only available with ``LinearRoutedQueryMemory``."""
+        return self.routed_query_memory.entries
+
+    @routed_queries.setter
+    def routed_queries(self, entries: list[RoutedQuery]) -> None:
+        self.routed_query_memory.entries = entries
 
     def has_doc(self, doc_id: str) -> bool:
         return doc_id in self.owned_docs
@@ -202,23 +277,12 @@ class Peer:
         resolve_query_embedding: Callable[[int], np.ndarray],
         comparison_counts: VectorComparisonCounts | None = None,
     ) -> list[Referral]:
-        referrals: list[Referral] = []
-        for routed_query in self.routed_queries:
-            if comparison_counts is not None:
-                comparison_counts.routed_query_memory_comparisons += 1
-            stored_embedding = resolve_query_embedding(routed_query.query_index)
-            similarity = float(np.dot(stored_embedding, query_embedding))
-            if similarity < similarity_threshold:
-                continue
-            referrals.append(
-                Referral(
-                    peer_id=routed_query.original_peer_id,
-                    closest_doc_id=routed_query.clicked_doc_id,
-                    similarity=similarity,
-                    source="routed_query",
-                )
-            )
-        return referrals
+        return self.routed_query_memory.referrals(
+            query_embedding,
+            similarity_threshold=similarity_threshold,
+            resolve_query_embedding=resolve_query_embedding,
+            comparison_counts=comparison_counts,
+        )
 
     def _merge_referrals(
         self,
@@ -330,7 +394,5 @@ class Peer:
         )
 
     def record_routed_query(self, routed_query: RoutedQuery) -> None:
-        self.routed_queries.append(routed_query)
-        if self.max_routed_queries > 0 and len(self.routed_queries) > self.max_routed_queries:
-            self.routed_queries = self.routed_queries[-self.max_routed_queries :]
+        self.routed_query_memory.record(routed_query)
 

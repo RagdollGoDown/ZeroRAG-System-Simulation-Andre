@@ -423,6 +423,39 @@ class ReplicaOptimizationTests(unittest.TestCase):
         peer.record_routed_query(computation.routed_query)
         self.assertEqual(len(peer.routed_queries), 1)
 
+    def test_peer_delegates_to_injected_routed_query_memory(self) -> None:
+        class StubMemory:
+            def __init__(self) -> None:
+                self.recorded: list[RoutedQuery] = []
+
+            def referrals(self, query_embedding, *, comparison_counts=None, **_):
+                if comparison_counts is not None:
+                    comparison_counts.routed_query_memory_comparisons += 3
+                return [Referral(peer_id=5, closest_doc_id="doc_s", similarity=0.5, source="stub")]
+
+            def record(self, routed_query: RoutedQuery) -> None:
+                self.recorded.append(routed_query)
+
+        memory = StubMemory()
+        peer = Peer(peer_id=2, routed_query_memory=memory)
+        counts = VectorComparisonCounts()
+        response = peer.respond_to_query(
+            query_embedding=np.asarray([1.0, 0.0], dtype=np.float32),
+            query_index=4,
+            target_doc_id="doc_a",
+            original_peer_id=9,
+            referral_limit=5,
+            similarity_threshold=0.1,
+            resolve_query_embedding=lambda index: np.zeros(2, dtype=np.float32),
+            allow_local_hit=False,
+            use_routed_query_memory=True,
+            comparison_counts=counts,
+        )
+
+        self.assertEqual([referral.peer_id for referral in response.referrals], [5])
+        self.assertEqual(counts.routed_query_memory_comparisons, 3)
+        self.assertEqual([routed.query_index for routed in memory.recorded], [4])
+
     def test_network_commits_routed_query_memory_only_after_success(self) -> None:
         network = self._make_network(topology_mode="static_initial_connections")
         network.seed_peer_docs({2: ["doc_a"]})
