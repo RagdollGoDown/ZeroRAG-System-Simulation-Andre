@@ -615,6 +615,17 @@ def main() -> None:
         help="Seed for the catapult_buckets LSH hyperplanes",
     )
     parser.add_argument(
+        "--document-index",
+        choices=("linear", "vamana", "vamana_catapults"),
+        default="linear",
+        help=(
+            "How peers find their owned document closest to a query: exact scan "
+            "('linear'), a Vamana graph ('vamana'), or a Vamana graph with "
+            "Catapult starting points ('vamana_catapults', sequential only). "
+            "Both graph options need catapultpy"
+        ),
+    )
+    parser.add_argument(
         "--routing-mode",
         choices=("semantic_query_memory", "replica_only"),
         default="semantic_query_memory",
@@ -987,6 +998,7 @@ def main() -> None:
         catapult_num_hash=args.catapult_num_hash,
         catapult_bucket_capacity=args.catapult_bucket_capacity,
         catapult_lsh_seed=args.catapult_lsh_seed,
+        document_index=args.document_index,
         routing_mode=args.routing_mode,
         topology_mode=args.topology_mode,
         selection_mode=args.selection_mode,
@@ -1177,6 +1189,7 @@ def main() -> None:
             "catapult_num_hash": config.catapult_num_hash,
             "catapult_bucket_capacity": config.catapult_bucket_capacity,
             "catapult_lsh_seed": config.catapult_lsh_seed,
+            "document_index": config.document_index,
             "max_owned_docs": config.max_owned_docs,
             "profile_search": config.profile_search,
             "churn_mode": config.churn_mode,

@@ -1,0 +1,153 @@
+"""Owned-document index backed by Catapult's Vamana graph.
+
+Drop-in alternative to :class:`src.peer.DocumentCatalog`. A peer's owned
+documents live in a ``catapultpy.VamanaIndex`` (DiskANN's Vamana graph) and a
+lookup is a beam search that compares the query against only the documents it
+visits, instead of against every owned document.
+
+Peers holding fewer than ``graph_min_size`` documents use an exact scan
+(``DocumentCatalog``), since a graph search would not save comparisons there.
+When a peer reaches ``graph_min_size`` documents they are shuffled and loaded
+into the graph in one ``build``; the peer keeps the graph from then on, even
+if it shrinks again. Removals are lazy, as in FreshDiskANN: the graph is
+consolidated once pending deletions exceed ``consolidate_fraction`` of the
+documents it holds.
+
+With ``catapults_enabled`` every search also caches its best result as a
+catapult starting point in an LSH bucket, so later similar queries start their
+search near it. That changes the index during searches, which is lost in
+``epoch_parallel`` workers; ``SimulationConfig`` rejects that combination.
+
+Only comparisons made by lookups are counted. Comparisons spent building and
+updating the graph are in ``graph.update_stats`` and not yet reported.
+
+The graph uses squared L2 distance; similarities are reported as ``1 - d / 2``,
+which equals the dot product used by ``DocumentCatalog`` for unit vectors.
+
+Requires the ``catapultpy`` bindings (``maturin develop`` in
+``catapult/bindings``); the import is deferred so the default catalog does not
+need them.
+"""
+
+from __future__ import annotations
+
+import numpy as np
+
+from src.peer import DocumentCatalog, Referral, VectorComparisonCounts
+
+
+class CatapultGraphDocumentIndex:
+    __slots__ = (
+        "_catalog",
+        "_graph",
+        "_rng",
+        "catapults_enabled",
+        "graph_min_size",
+        "consolidate_fraction",
+        "search_beam_width",
+        "seed",
+    )
+
+    def __init__(
+        self,
+        *,
+        catapults_enabled: bool = False,
+        graph_min_size: int = 64,
+        consolidate_fraction: float = 0.2,
+        search_beam_width: int = 32,
+        seed: int = 42,
+    ) -> None:
+        self._catalog = DocumentCatalog()
+        self._graph = None
+        self._rng = np.random.default_rng(seed)
+        self.catapults_enabled = catapults_enabled
+        self.graph_min_size = graph_min_size
+        self.consolidate_fraction = consolidate_fraction
+        self.search_beam_width = search_beam_width
+        self.seed = seed
+
+    @property
+    def size(self) -> int:
+        if self._graph is None:
+            return self._catalog.size
+        return len(self._graph)
+
+    @property
+    def graph(self):
+        """The ``catapultpy.VamanaIndex``, or ``None`` while the peer is small."""
+        return self._graph
+
+    def upsert(self, doc_id: str, embedding: np.ndarray) -> None:
+        vector = np.asarray(embedding, dtype=np.float32)
+        if self._graph is not None:
+            self._graph.upsert(doc_id, vector)
+            self._maybe_consolidate()
+            return
+        self._catalog.upsert(doc_id, vector)
+        if self._catalog.size >= self.graph_min_size:
+            self._build_graph()
+
+    def remove(self, doc_id: str) -> None:
+        if self._graph is None:
+            self._catalog.remove(doc_id)
+            return
+        if self._graph.remove(doc_id):
+            self._maybe_consolidate()
+
+    def clear(self) -> None:
+        self._catalog.clear()
+        self._graph = None
+
+    def best_referral(
+        self,
+        *,
+        peer_id: int,
+        query_embedding: np.ndarray,
+        source: str,
+        comparison_counts: VectorComparisonCounts | None = None,
+    ) -> Referral | None:
+        if self._graph is None:
+            return self._catalog.best_referral(
+                peer_id=peer_id,
+                query_embedding=query_embedding,
+                source=source,
+                comparison_counts=comparison_counts,
+            )
+
+        result = self._graph.search(
+            np.asarray(query_embedding, dtype=np.float32),
+            k=1,
+            beam_width=self.search_beam_width,
+        )
+        if comparison_counts is not None:
+            comparison_counts.neighbor_doc_vector_comparisons += result.dists_computed
+        if not result.keys:
+            return None
+        return Referral(
+            peer_id=peer_id,
+            closest_doc_id=result.keys[0],
+            similarity=1.0 - float(result.distances[0]) / 2.0,
+            source=source,
+        )
+
+    def _build_graph(self) -> None:
+        from catapultpy import VamanaIndex
+
+        catalog = self._catalog
+        order = self._rng.permutation(catalog.size)
+        graph = VamanaIndex(
+            int(catalog.vectors.shape[1]),
+            catapults_enabled=self.catapults_enabled,
+            seed=self.seed,
+        )
+        graph.build(
+            [catalog.doc_ids[row] for row in order],
+            catalog.vectors[order],
+        )
+        self._graph = graph
+        catalog.clear()
+
+    def _maybe_consolidate(self) -> None:
+        graph = self._graph
+        if graph.pending_deletes > self.consolidate_fraction * len(graph):
+            graph.consolidate()

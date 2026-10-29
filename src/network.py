@@ -12,6 +12,8 @@ import numpy as np
 from src.dataset import QueryEvent
 from src.metrics import MetricsTracker, QueryLog
 from src.peer import (
+    DocumentCatalog,
+    DocumentIndex,
     Peer,
     PeerResponse,
     Referral,
@@ -50,6 +52,7 @@ class SimulationConfig:
     catapult_num_hash: int = 8
     catapult_bucket_capacity: int = 40
     catapult_lsh_seed: int = 42
+    document_index: str = "linear"
     max_owned_docs: int = 0
     profile_search: bool = False
     churn_mode: str = "none"
@@ -80,6 +83,11 @@ class SimulationConfig:
             raise ValueError("external_acquisition_probability must be between 0 and 1")
         if self.routed_query_memory not in {"linear", "catapult_buckets"}:
             raise ValueError(f"Unsupported routed_query_memory={self.routed_query_memory!r}")
+        if self.document_index not in {"linear", "vamana", "vamana_catapults"}:
+            raise ValueError(f"Unsupported document_index={self.document_index!r}")
+        if self.document_index == "vamana_catapults" and self.execution_mode == "epoch_parallel":
+            # Searches cache catapults in the index; forked workers would drop them.
+            raise ValueError("document_index='vamana_catapults' requires execution_mode='sequential'")
 
 
 @dataclass(frozen=True, slots=True)
@@ -161,6 +169,7 @@ class ZeroRAGNetwork:
                 max_routed_queries=config.max_routed_queries,
                 max_owned_docs=config.max_owned_docs,
                 routed_query_memory=self._new_routed_query_memory(),
+                owned_doc_catalog=self._new_document_index(),
             )
             if (
                 self.PROGRESS_LOG_INTERVAL > 0
@@ -281,6 +290,17 @@ class ZeroRAGNetwork:
             seed=self.config.catapult_lsh_seed,
         )
 
+    def _new_document_index(self) -> DocumentIndex:
+        """Build a peer's owned-document index."""
+
+        if self.config.document_index == "linear":
+            return DocumentCatalog()
+        from src.catapult_document_index import CatapultGraphDocumentIndex
+
+        return CatapultGraphDocumentIndex(
+            catapults_enabled=self.config.document_index == "vamana_catapults",
+        )
+
     def add_peer(self, peer_id: int) -> Peer:
         peer = self.peers.get(peer_id)
         if peer is None:
@@ -290,6 +310,7 @@ class ZeroRAGNetwork:
                 max_routed_queries=self.config.max_routed_queries,
                 max_owned_docs=self.config.max_owned_docs,
                 routed_query_memory=self._new_routed_query_memory(),
+                owned_doc_catalog=self._new_document_index(),
             )
             self.peers[peer_id] = peer
         self.active_peer_ids.add(peer_id)
