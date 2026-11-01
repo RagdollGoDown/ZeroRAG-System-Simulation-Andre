@@ -12,7 +12,9 @@ class DocumentIndex(Protocol):
 
     Implementations (exact scan, proximity graph, ...) must add every vector
     comparison a lookup performs to
-    ``comparison_counts.neighbor_doc_vector_comparisons``.
+    ``comparison_counts.neighbor_doc_vector_comparisons`` for ``best_referral``
+    (a neighbor's docs) and ``comparison_counts.local_doc_vector_comparisons``
+    for ``top_k`` (the peer searching its own docs).
 
     ``start_keys`` are doc ids a caller suggests as search starting points.
     Implementations may ignore them, and must skip ids they do not hold.
@@ -35,6 +37,17 @@ class DocumentIndex(Protocol):
         comparison_counts: VectorComparisonCounts | None = None,
         start_keys: list[str] | None = None,
     ) -> Referral | None: ...
+
+    def top_k(
+        self,
+        query_embedding: np.ndarray,
+        *,
+        k: int,
+        start_keys: list[str] | None = None,
+        comparison_counts: VectorComparisonCounts | None = None,
+    ) -> list[tuple[str, float]]:
+        """The ``k`` docs most similar to the query, closest first, as ``(doc_id, similarity)``."""
+        ...
 
 
 @dataclass(slots=True)
@@ -82,6 +95,27 @@ class DocumentCatalog:
             similarity=float(similarities[best_idx]),
             source=source,
         )
+
+    def top_k(
+        self,
+        query_embedding: np.ndarray,
+        *,
+        k: int,
+        start_keys: list[str] | None = None,
+        comparison_counts: VectorComparisonCounts | None = None,
+    ) -> list[tuple[str, float]]:
+        # An exact scan compares every document, so start_keys are not needed.
+        if k <= 0:
+            raise ValueError("k must be positive")
+        if comparison_counts is not None:
+            comparison_counts.local_doc_vector_comparisons += self.size
+        if self.size == 0:
+            return []
+        similarities = self.vectors[: self.size] @ query_embedding
+        k = min(k, self.size)
+        top_rows = np.argpartition(-similarities, k - 1)[:k]
+        top_rows = top_rows[np.argsort(-similarities[top_rows], kind="stable")]
+        return [(self.doc_ids[row], float(similarities[row])) for row in top_rows]
 
     def remove(self, doc_id: str) -> None:
         row_idx = self.row_by_doc_id.pop(doc_id, None)

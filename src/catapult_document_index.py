@@ -18,9 +18,9 @@ catapult starting point in an LSH bucket, so later similar queries start their
 search near it. That changes the index during searches, which is lost in
 ``epoch_parallel`` workers; ``SimulationConfig`` rejects that combination.
 
-``best_referral`` takes optional ``start_keys``: doc ids a caller suggests as
-extra starting points, used like catapults. Ids the peer does not hold are
-skipped, and the exact scan ignores them.
+``best_referral`` and ``top_k`` take optional ``start_keys``: doc ids a caller
+suggests as extra starting points, used like catapults. Ids the peer does not
+hold are skipped, and the exact scan ignores them.
 
 Only comparisons made by lookups are counted. Comparisons spent building and
 updating the graph are in ``graph.update_stats`` and not yet reported.
@@ -135,6 +135,32 @@ class CatapultGraphDocumentIndex:
             similarity=1.0 - float(result.distances[0]) / 2.0,
             source=source,
         )
+
+    def top_k(
+        self,
+        query_embedding: np.ndarray,
+        *,
+        k: int,
+        start_keys: list[str] | None = None,
+        comparison_counts: VectorComparisonCounts | None = None,
+    ) -> list[tuple[str, float]]:
+        if self._graph is None:
+            return self._catalog.top_k(
+                query_embedding, k=k, comparison_counts=comparison_counts
+            )
+
+        result = self._graph.search(
+            np.asarray(query_embedding, dtype=np.float32),
+            k=k,
+            beam_width=max(self.search_beam_width, k),
+            start_keys=start_keys,
+        )
+        if comparison_counts is not None:
+            comparison_counts.local_doc_vector_comparisons += result.dists_computed
+        return [
+            (doc_id, 1.0 - float(distance) / 2.0)
+            for doc_id, distance in zip(result.keys, result.distances)
+        ]
 
     def _build_graph(self) -> None:
         from catapultpy import VamanaIndex
