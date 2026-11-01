@@ -38,13 +38,14 @@ class CatapultGraphDocumentIndexTests(unittest.TestCase):
         for row, vector in enumerate(vectors):
             index.upsert(f"doc_{row}", vector)
 
-    def lookup(self, index, query: np.ndarray):
+    def lookup(self, index, query: np.ndarray, **kwargs):
         counts = VectorComparisonCounts()
         referral = index.best_referral(
             peer_id=7,
             query_embedding=query,
             source="neighbor_doc",
             comparison_counts=counts,
+            **kwargs,
         )
         return referral, counts.neighbor_doc_vector_comparisons
 
@@ -151,6 +152,49 @@ class CatapultGraphDocumentIndexTests(unittest.TestCase):
         self.lookup(index, vectors[3])
         self.lookup(index, vectors[3])
         self.assertEqual(index.graph.search_stats.searches_with_catapults, 1)
+
+    def test_exact_scan_ignores_start_keys(self) -> None:
+        rng = np.random.default_rng(7)
+        vectors = _unit_rows(rng, GRAPH_MIN_SIZE - 1)
+        index = self.make_index()
+        self.fill(index, vectors)
+
+        query = _unit_rows(rng, 1)[0]
+        self.assertEqual(
+            self.lookup(index, query, start_keys=["doc_0", "missing"]),
+            self.lookup(index, query),
+        )
+
+    def test_no_start_keys_matches_plain_search(self) -> None:
+        rng = np.random.default_rng(8)
+        vectors = _unit_rows(rng, 200)
+        index = self.make_index()
+        self.fill(index, vectors)
+
+        for query in _unit_rows(rng, 5):
+            plain = self.lookup(index, query)
+            self.assertEqual(self.lookup(index, query, start_keys=None), plain)
+            self.assertEqual(self.lookup(index, query, start_keys=[]), plain)
+
+    def test_start_key_leads_search_to_its_doc(self) -> None:
+        rng = np.random.default_rng(9)
+        vectors = _unit_rows(rng, 200)
+        index = self.make_index(search_beam_width=1)
+        self.fill(index, vectors)
+
+        for row in range(0, len(vectors), 20):
+            referral, _ = self.lookup(index, vectors[row], start_keys=[f"doc_{row}"])
+            self.assertEqual(referral.closest_doc_id, f"doc_{row}")
+
+    def test_unknown_and_removed_start_keys_are_skipped(self) -> None:
+        rng = np.random.default_rng(10)
+        vectors = _unit_rows(rng, 200)
+        index = self.make_index()
+        self.fill(index, vectors)
+        index.remove("doc_5")
+
+        referral, _ = self.lookup(index, vectors[5], start_keys=["doc_5", "missing"])
+        self.assertNotEqual(referral.closest_doc_id, "doc_5")
 
 
 class DocumentIndexConfigTests(unittest.TestCase):

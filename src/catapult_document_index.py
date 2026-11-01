@@ -18,6 +18,10 @@ catapult starting point in an LSH bucket, so later similar queries start their
 search near it. That changes the index during searches, which is lost in
 ``epoch_parallel`` workers; ``SimulationConfig`` rejects that combination.
 
+``best_referral`` takes optional ``start_keys``: doc ids a caller suggests as
+extra starting points, used like catapults. Ids the peer does not hold are
+skipped, and the exact scan ignores them.
+
 Only comparisons made by lookups are counted. Comparisons spent building and
 updating the graph are in ``graph.update_stats`` and not yet reported.
 
@@ -105,6 +109,7 @@ class CatapultGraphDocumentIndex:
         query_embedding: np.ndarray,
         source: str,
         comparison_counts: VectorComparisonCounts | None = None,
+        start_keys: list[str] | None = None,
     ) -> Referral | None:
         if self._graph is None:
             return self._catalog.best_referral(
@@ -118,6 +123,7 @@ class CatapultGraphDocumentIndex:
             np.asarray(query_embedding, dtype=np.float32),
             k=1,
             beam_width=self.search_beam_width,
+            start_keys=start_keys,
         )
         if comparison_counts is not None:
             comparison_counts.neighbor_doc_vector_comparisons += result.dists_computed

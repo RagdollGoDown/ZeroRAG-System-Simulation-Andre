@@ -13,6 +13,9 @@ class DocumentIndex(Protocol):
     Implementations (exact scan, proximity graph, ...) must add every vector
     comparison a lookup performs to
     ``comparison_counts.neighbor_doc_vector_comparisons``.
+
+    ``start_keys`` are doc ids a caller suggests as search starting points.
+    Implementations may ignore them, and must skip ids they do not hold.
     """
 
     size: int
@@ -30,6 +33,7 @@ class DocumentIndex(Protocol):
         query_embedding: np.ndarray,
         source: str,
         comparison_counts: VectorComparisonCounts | None = None,
+        start_keys: list[str] | None = None,
     ) -> Referral | None: ...
 
 
@@ -63,7 +67,9 @@ class DocumentCatalog:
         query_embedding: np.ndarray,
         source: str,
         comparison_counts: VectorComparisonCounts | None = None,
+        start_keys: list[str] | None = None,
     ) -> Referral | None:
+        # An exact scan compares every document, so start_keys are not needed.
         if comparison_counts is not None:
             comparison_counts.neighbor_doc_vector_comparisons += self.size
         if self.size == 0:
@@ -314,12 +320,14 @@ class Peer:
         *,
         source: str,
         comparison_counts: VectorComparisonCounts | None = None,
+        start_keys: list[str] | None = None,
     ) -> Referral | None:
         return self.owned_doc_catalog.best_referral(
             peer_id=self.peer_id,
             query_embedding=query_embedding,
             source=source,
             comparison_counts=comparison_counts,
+            start_keys=start_keys,
         )
 
     def _best_routed_query_referrals(

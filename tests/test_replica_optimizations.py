@@ -474,7 +474,9 @@ class ReplicaOptimizationTests(unittest.TestCase):
             def clear(self) -> None:
                 self.size = 0
 
-            def best_referral(self, *, peer_id, query_embedding, source, comparison_counts=None):
+            def best_referral(
+                self, *, peer_id, query_embedding, source, comparison_counts=None, start_keys=None
+            ):
                 if comparison_counts is not None:
                     comparison_counts.neighbor_doc_vector_comparisons += 2
                 return Referral(peer_id=peer_id, closest_doc_id="doc_s", similarity=0.5, source=source)
