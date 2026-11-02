@@ -305,6 +305,8 @@ class NetworkLocalSearchTests(unittest.TestCase):
             {"local_hit_mode": "search", "start_key_cache": "linear"},
             {"start_key_cache": "catapult_buckets"},
             {"local_hit_mode": "search", "start_key_record_k": 0},
+            {"local_hit_mode": "search", "start_key_max_keys": 0},
+            {"graph_beam_width": 0},
         ):
             with self.subTest(**kwargs), self.assertRaises(ValueError):
                 SimulationConfig(**kwargs)
@@ -363,6 +365,13 @@ class NetworkLocalSearchTests(unittest.TestCase):
 
         self.query_peer(network, self.HOLDER, self.ranking[0])
         self.assertEqual(network.peers[self.HOLDER].owned_doc_catalog.start_keys_seen, [None])
+
+    @unittest.skipIf(catapultpy is None, "catapultpy bindings are not installed")
+    def test_graph_beam_width_reaches_every_graph_index(self) -> None:
+        network = self.make_network(document_index="vamana", graph_beam_width=4)
+
+        self.assertEqual(network.peers[self.ORIGIN].owned_doc_catalog.search_beam_width, 4)
+        self.assertEqual(network._new_document_index().search_beam_width, 4)
 
     @unittest.skipIf(catapultpy is None, "catapultpy bindings are not installed")
     def test_catapult_cache_sends_previous_results_as_start_keys(self) -> None:

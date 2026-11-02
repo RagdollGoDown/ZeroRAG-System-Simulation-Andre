@@ -54,6 +54,8 @@ class SimulationConfig:
     catapult_bucket_capacity: int = 40
     catapult_lsh_seed: int = 42
     document_index: str = "linear"
+    # Beam width of graph document-index searches; top-k searches use at least k.
+    graph_beam_width: int = 8
     # "id": a hop hits if the peer owns the target; "search": only if a top-k
     # search of the peer's docs returns it.
     local_hit_mode: str = "id"
@@ -64,6 +66,8 @@ class SimulationConfig:
     start_key_bucket_capacity: int = 100
     # Docs recorded per search response; None records all local_search_k.
     start_key_record_k: int | None = None
+    # Start keys sent per query; None sends up to the record count.
+    start_key_max_keys: int | None = None
     max_owned_docs: int = 0
     profile_search: bool = False
     churn_mode: str = "none"
@@ -116,6 +120,10 @@ class SimulationConfig:
             raise ValueError("start_key_cache requires local_hit_mode='search'")
         if self.start_key_record_k is not None and self.start_key_record_k < 1:
             raise ValueError("start_key_record_k must be >= 1")
+        if self.start_key_max_keys is not None and self.start_key_max_keys < 1:
+            raise ValueError("start_key_max_keys must be >= 1")
+        if self.graph_beam_width < 1:
+            raise ValueError("graph_beam_width must be >= 1")
 
 
 @dataclass(frozen=True, slots=True)
@@ -333,6 +341,7 @@ class ZeroRAGNetwork:
 
         return CatapultGraphDocumentIndex(
             catapults_enabled=self.config.document_index == "vamana_catapults",
+            search_beam_width=self.config.graph_beam_width,
         )
 
     def _new_start_key_cache(self) -> StartKeyCache | None:
@@ -347,6 +356,7 @@ class ZeroRAGNetwork:
             doc_index_of=self.doc_lookup.index_of,
             doc_id_at=self.doc_lookup.key_at,
             record_k=self.config.start_key_record_k or self.config.local_search_k,
+            max_keys=self.config.start_key_max_keys,
             num_hash=self.config.start_key_num_hash,
             bucket_capacity=self.config.start_key_bucket_capacity,
             seed=self.config.catapult_lsh_seed,

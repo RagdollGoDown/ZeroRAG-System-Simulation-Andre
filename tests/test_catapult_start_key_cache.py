@@ -31,7 +31,9 @@ class CatapultStartKeyCacheTests(unittest.TestCase):
         row_by_doc_id = {doc_id: row for row, doc_id in enumerate(DOC_IDS)}
         self.doc_index_of = row_by_doc_id.__getitem__
 
-    def make_cache(self, *, record_k: int = 10, bucket_capacity: int = 100):
+    def make_cache(
+        self, *, record_k: int = 10, max_keys: int | None = None, bucket_capacity: int = 100
+    ):
         from src.catapult_start_key_cache import CatapultStartKeyCache
 
         return CatapultStartKeyCache(
@@ -39,6 +41,7 @@ class CatapultStartKeyCacheTests(unittest.TestCase):
             doc_index_of=self.doc_index_of,
             doc_id_at=DOC_IDS.__getitem__,
             record_k=record_k,
+            max_keys=max_keys,
             num_hash=8,
             bucket_capacity=bucket_capacity,
         )
@@ -88,9 +91,26 @@ class CatapultStartKeyCacheTests(unittest.TestCase):
 
         self.assertEqual(cache.entries, [])
 
-    def test_rejects_non_positive_record_k(self) -> None:
-        with self.assertRaises(ValueError):
-            self.make_cache(record_k=0)
+    def test_default_cap_sends_one_response_worth_of_the_latest_keys(self) -> None:
+        cache = self.make_cache(record_k=2)
+        cache.record(self.query, 2, ("doc_0", "doc_1"))
+        cache.record(self.query, 2, ("doc_2", "doc_3"))
+
+        self.assertEqual(cache.start_keys(self.query, 2), ["doc_2", "doc_3"])
+        self.assertEqual(len(cache.entries), 4)
+
+    def test_max_keys_keeps_the_closest_doc_of_the_latest_response(self) -> None:
+        cache = self.make_cache(max_keys=1)
+        cache.record(self.query, 2, ("doc_0", "doc_1"))
+        cache.record(self.query, 3, ("doc_5",))
+        cache.record(self.query, 2, ("doc_2", "doc_3"))
+
+        self.assertEqual(cache.start_keys(self.query, 2), ["doc_2"])
+
+    def test_rejects_non_positive_record_k_or_max_keys(self) -> None:
+        for kwargs in ({"record_k": 0}, {"max_keys": 0}):
+            with self.subTest(**kwargs), self.assertRaises(ValueError):
+                self.make_cache(**kwargs)
 
 
 if __name__ == "__main__":

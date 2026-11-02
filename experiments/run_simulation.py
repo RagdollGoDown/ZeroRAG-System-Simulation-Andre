@@ -626,6 +626,68 @@ def main() -> None:
         ),
     )
     parser.add_argument(
+        "--local-hit-mode",
+        choices=("id", "search"),
+        default="id",
+        help=(
+            "When a queried peer counts as holding the target: it owns the doc "
+            "('id'), or a top-k search of its owned docs returns it ('search', "
+            "sequential only, not with --selection-mode random_walk)"
+        ),
+    )
+    parser.add_argument(
+        "--local-search-k",
+        type=int,
+        default=10,
+        help="Docs each queried peer returns from its local search with --local-hit-mode search",
+    )
+    parser.add_argument(
+        "--start-key-cache",
+        choices=("none", "catapult_buckets"),
+        default="none",
+        help=(
+            "Per-peer cache of other peers' search results, sent back to them as "
+            "search starting points: off ('none') or Catapult LSH buckets "
+            "('catapult_buckets', needs catapultpy and --local-hit-mode search)"
+        ),
+    )
+    parser.add_argument(
+        "--start-key-num-hash",
+        type=int,
+        default=8,
+        help="LSH bits for the start-key cache (2**n buckets per peer)",
+    )
+    parser.add_argument(
+        "--start-key-bucket-capacity",
+        type=int,
+        default=100,
+        help="(peer, doc) pairs kept per start-key cache bucket (LRU)",
+    )
+    parser.add_argument(
+        "--start-key-record-k",
+        type=int,
+        default=None,
+        help="Docs recorded per search response in the start-key cache (default: --local-search-k)",
+    )
+    parser.add_argument(
+        "--start-key-max-keys",
+        type=int,
+        default=None,
+        help=(
+            "Most recent start keys sent per query; each costs the queried peer one "
+            "distance computation (default: --start-key-record-k)"
+        ),
+    )
+    parser.add_argument(
+        "--graph-beam-width",
+        type=int,
+        default=8,
+        help=(
+            "Beam width of vamana/vamana_catapults document searches; top-k hop "
+            "searches use at least --local-search-k"
+        ),
+    )
+    parser.add_argument(
         "--routing-mode",
         choices=("semantic_query_memory", "replica_only"),
         default="semantic_query_memory",
@@ -999,6 +1061,14 @@ def main() -> None:
         catapult_bucket_capacity=args.catapult_bucket_capacity,
         catapult_lsh_seed=args.catapult_lsh_seed,
         document_index=args.document_index,
+        local_hit_mode=args.local_hit_mode,
+        local_search_k=args.local_search_k,
+        start_key_cache=args.start_key_cache,
+        start_key_num_hash=args.start_key_num_hash,
+        start_key_bucket_capacity=args.start_key_bucket_capacity,
+        start_key_record_k=args.start_key_record_k,
+        start_key_max_keys=args.start_key_max_keys,
+        graph_beam_width=args.graph_beam_width,
         routing_mode=args.routing_mode,
         topology_mode=args.topology_mode,
         selection_mode=args.selection_mode,
@@ -1190,6 +1260,14 @@ def main() -> None:
             "catapult_bucket_capacity": config.catapult_bucket_capacity,
             "catapult_lsh_seed": config.catapult_lsh_seed,
             "document_index": config.document_index,
+            "local_hit_mode": config.local_hit_mode,
+            "local_search_k": config.local_search_k,
+            "start_key_cache": config.start_key_cache,
+            "start_key_num_hash": config.start_key_num_hash,
+            "start_key_bucket_capacity": config.start_key_bucket_capacity,
+            "start_key_record_k": config.start_key_record_k,
+            "start_key_max_keys": config.start_key_max_keys,
+            "graph_beam_width": config.graph_beam_width,
             "max_owned_docs": config.max_owned_docs,
             "profile_search": config.profile_search,
             "churn_mode": config.churn_mode,

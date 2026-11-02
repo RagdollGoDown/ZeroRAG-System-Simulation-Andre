@@ -12,7 +12,8 @@ evicts its least recently recorded pair once ``bucket_capacity`` is full, and
 recording a pair again refreshes it. Doc ids map to rows through the shared
 lookup, so there is no per-peer id table to grow. The cache performs no vector
 comparisons of its own; every start key it returns costs the queried peer one
-distance computation, which that peer's search counts.
+distance computation, which that peer's search counts, so at most ``max_keys``
+of the most recently recorded keys are sent.
 
 Requires the ``catapultpy`` bindings (``maturin develop`` in
 ``catapult/bindings``); the import is deferred so runs without a start-key
@@ -27,7 +28,7 @@ import numpy as np
 
 
 class CatapultStartKeyCache:
-    __slots__ = ("_starter", "_doc_index_of", "_doc_id_at", "_record_k")
+    __slots__ = ("_starter", "_doc_index_of", "_doc_id_at", "_record_k", "_max_keys")
 
     def __init__(
         self,
@@ -36,18 +37,23 @@ class CatapultStartKeyCache:
         doc_index_of: Callable[[str], int],
         doc_id_at: Callable[[int], str],
         record_k: int,
+        max_keys: int | None = None,
         num_hash: int = 8,
         bucket_capacity: int = 100,
         seed: int = 42,
     ) -> None:
+        """``max_keys=None`` sends up to ``record_k`` keys, one response's worth."""
         if record_k < 1:
             raise ValueError("record_k must be >= 1")
+        if max_keys is not None and max_keys < 1:
+            raise ValueError("max_keys must be >= 1")
         from catapultpy import PairEngineStarter
 
         self._starter = PairEngineStarter(num_hash, bucket_capacity, dim, seed=seed)
         self._doc_index_of = doc_index_of
         self._doc_id_at = doc_id_at
         self._record_k = record_k
+        self._max_keys = record_k if max_keys is None else max_keys
 
     @property
     def entries(self) -> list[tuple[int, str]]:
@@ -63,12 +69,14 @@ class CatapultStartKeyCache:
         )
 
     def start_keys(self, query_embedding: np.ndarray, peer_id: int) -> list[str] | None:
-        # Newest first; the queried peer's search does not depend on the order.
-        keys = [
-            self._doc_id_at(doc_index)
-            for key, doc_index in reversed(self._select(query_embedding).catapults)
-            if key == peer_id
-        ]
+        # Newest first, so the cap keeps the latest response's closest docs.
+        keys: list[str] = []
+        for key, doc_index in reversed(self._select(query_embedding).catapults):
+            if key != peer_id:
+                continue
+            keys.append(self._doc_id_at(doc_index))
+            if len(keys) == self._max_keys:
+                break
         return keys or None
 
     def record(
