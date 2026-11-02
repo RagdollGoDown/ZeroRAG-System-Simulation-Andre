@@ -1,0 +1,82 @@
+"""Start-key cache backed by Catapult's LSH bucket system.
+
+Implements :class:`src.peer.StartKeyCache` for the peer that originates
+queries. When peer B's local search answers a query, the doc ids it returned
+are stored in that query's LSH bucket as ``(B, doc_index)`` pairs, where
+``doc_index`` is the doc's row in the shared doc embedding table. A later query
+that hashes to the same bucket sends B the docs paired with B as starting
+points for B's search.
+
+Buckets are keyed by the query, so no doc embeddings are stored. Each bucket
+evicts its least recently recorded pair once ``bucket_capacity`` is full, and
+recording a pair again refreshes it. Doc ids map to rows through the shared
+lookup, so there is no per-peer id table to grow. The cache performs no vector
+comparisons of its own; every start key it returns costs the queried peer one
+distance computation, which that peer's search counts.
+
+Requires the ``catapultpy`` bindings (``maturin develop`` in
+``catapult/bindings``); the import is deferred so runs without a start-key
+cache do not need them.
+"""
+
+from __future__ import annotations
+
+from typing import Callable
+
+import numpy as np
+
+
+class CatapultStartKeyCache:
+    __slots__ = ("_starter", "_doc_index_of", "_doc_id_at", "_record_k")
+
+    def __init__(
+        self,
+        *,
+        dim: int,
+        doc_index_of: Callable[[str], int],
+        doc_id_at: Callable[[int], str],
+        record_k: int,
+        num_hash: int = 8,
+        bucket_capacity: int = 100,
+        seed: int = 42,
+    ) -> None:
+        if record_k < 1:
+            raise ValueError("record_k must be >= 1")
+        from catapultpy import PairEngineStarter
+
+        self._starter = PairEngineStarter(num_hash, bucket_capacity, dim, seed=seed)
+        self._doc_index_of = doc_index_of
+        self._doc_id_at = doc_id_at
+        self._record_k = record_k
+
+    @property
+    def entries(self) -> list[tuple[int, str]]:
+        """Cached ``(peer_id, doc_id)`` pairs, bucket by bucket, oldest first."""
+        return [
+            (peer_id, self._doc_id_at(doc_index))
+            for peer_id, doc_index in self._starter.entries()
+        ]
+
+    def _select(self, query_embedding: np.ndarray):
+        return self._starter.select_starting_points(
+            np.asarray(query_embedding, dtype=np.float32).tolist()
+        )
+
+    def start_keys(self, query_embedding: np.ndarray, peer_id: int) -> list[str] | None:
+        # Newest first; the queried peer's search does not depend on the order.
+        keys = [
+            self._doc_id_at(doc_index)
+            for key, doc_index in reversed(self._select(query_embedding).catapults)
+            if key == peer_id
+        ]
+        return keys or None
+
+    def record(
+        self, query_embedding: np.ndarray, peer_id: int, doc_ids: tuple[str, ...]
+    ) -> None:
+        if not doc_ids:
+            return
+        signature = self._select(query_embedding).signature
+        # Insert the closest doc last so it is the last of them to be evicted.
+        for doc_id in reversed(doc_ids[: self._record_k]):
+            self._starter.new_catapult(signature, peer_id, self._doc_index_of(doc_id))

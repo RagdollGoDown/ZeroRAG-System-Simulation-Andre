@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import sys
+import tempfile
 import unittest
 from pathlib import Path
 
@@ -10,6 +11,7 @@ REPO_ROOT = Path(__file__).resolve().parents[1]
 if str(REPO_ROOT) not in sys.path:
     sys.path.insert(0, str(REPO_ROOT))
 
+from src.network import EmbeddingLookup, SimulationConfig, ZeroRAGNetwork
 from src.peer import DocumentCatalog, Peer, VectorComparisonCounts
 
 try:
@@ -213,6 +215,175 @@ class PeerLocalSearchResponseTests(unittest.TestCase):
             )
             self.assertEqual(response.searched_doc_ids, (f"doc_{row}",))
             self.assertTrue(response.found)
+
+
+class _StartKeyRecordingCatalog(DocumentCatalog):
+    def __init__(self) -> None:
+        super().__init__()
+        self.start_keys_seen: list[list[str] | None] = []
+
+    def top_k(self, query_embedding, *, k, start_keys=None, comparison_counts=None):
+        self.start_keys_seen.append(start_keys)
+        return super().top_k(
+            query_embedding, k=k, start_keys=start_keys, comparison_counts=comparison_counts
+        )
+
+
+class _RecordingStartKeyCache:
+    def __init__(self, start_keys: list[str] | None) -> None:
+        self._start_keys = start_keys
+        self.lookups: list[tuple[np.ndarray, int]] = []
+        self.records: list[tuple[np.ndarray, int, tuple[str, ...]]] = []
+
+    def start_keys(self, query_embedding: np.ndarray, peer_id: int) -> list[str] | None:
+        self.lookups.append((query_embedding, peer_id))
+        return self._start_keys
+
+    def record(self, query_embedding: np.ndarray, peer_id: int, doc_ids: tuple[str, ...]) -> None:
+        self.records.append((query_embedding, peer_id, doc_ids))
+
+
+class NetworkLocalSearchTests(unittest.TestCase):
+    ORIGIN = 1
+    HOLDER = 2
+
+    def setUp(self) -> None:
+        rng = np.random.default_rng(8)
+        self.doc_vectors = _unit_rows(rng, 20)
+        self.query = _unit_rows(rng, 1)[0]
+        self.ranking = _brute_force_ids(self.doc_vectors, self.query, 20)
+        temp_dir = tempfile.TemporaryDirectory()
+        self.addCleanup(temp_dir.cleanup)
+        temp_path = Path(temp_dir.name)
+        np.save(temp_path / "query_keys.npy", np.asarray(["q_0"], dtype=str))
+        np.save(temp_path / "query_embeddings.npy", self.query[None, :])
+        np.save(temp_path / "doc_keys.npy", np.asarray([f"doc_{row}" for row in range(20)], dtype=str))
+        np.save(temp_path / "doc_embeddings.npy", self.doc_vectors)
+        self.query_lookup = EmbeddingLookup(
+            keys_path=temp_path / "query_keys.npy",
+            embeddings_path=temp_path / "query_embeddings.npy",
+        )
+        self.doc_lookup = EmbeddingLookup(
+            keys_path=temp_path / "doc_keys.npy",
+            embeddings_path=temp_path / "doc_embeddings.npy",
+        )
+
+    def make_network(self, **config_kwargs) -> ZeroRAGNetwork:
+        network = ZeroRAGNetwork(
+            peer_ids=[self.ORIGIN, self.HOLDER],
+            query_lookup=self.query_lookup,
+            doc_lookup=self.doc_lookup,
+            config=SimulationConfig(**config_kwargs),
+        )
+        network.peers[self.HOLDER].owned_doc_catalog = _StartKeyRecordingCatalog()
+        network.seed_peer_docs({self.HOLDER: [f"doc_{row}" for row in range(20)]})
+        return network
+
+    def query_peer(self, network: ZeroRAGNetwork, peer_id: int, target_doc_id: str):
+        counts = VectorComparisonCounts()
+        response = network._query_peer(
+            peer_id,
+            query_embedding=self.query,
+            query_index=0,
+            target_doc_id=target_doc_id,
+            original_peer_id=self.ORIGIN,
+            comparison_counts=counts,
+        )
+        return response, counts
+
+    def give_origin_cache(self, network: ZeroRAGNetwork, start_keys: list[str] | None):
+        cache = _RecordingStartKeyCache(start_keys)
+        network.peers[self.ORIGIN].start_key_cache = cache
+        return cache
+
+    def test_config_rejects_unsupported_search_settings(self) -> None:
+        for kwargs in (
+            {"local_hit_mode": "nearest"},
+            {"local_search_k": 0},
+            {"local_hit_mode": "search", "execution_mode": "epoch_parallel"},
+            {"local_hit_mode": "search", "selection_mode": "random_walk"},
+            {"local_hit_mode": "search", "start_key_cache": "linear"},
+            {"start_key_cache": "catapult_buckets"},
+            {"local_hit_mode": "search", "start_key_record_k": 0},
+        ):
+            with self.subTest(**kwargs), self.assertRaises(ValueError):
+                SimulationConfig(**kwargs)
+
+    def test_id_mode_never_searches_or_uses_the_cache(self) -> None:
+        network = self.make_network()
+        cache = self.give_origin_cache(network, ["doc_0"])
+
+        response, counts = self.query_peer(network, self.HOLDER, self.ranking[-1])
+        self.assertTrue(response.found)
+        self.assertEqual(response.searched_doc_ids, ())
+        self.assertEqual(counts.local_doc_vector_comparisons, 20)
+        self.assertEqual(network.peers[self.HOLDER].owned_doc_catalog.start_keys_seen, [])
+        self.assertEqual((cache.lookups, cache.records), ([], []))
+
+    def test_search_mode_uses_local_search_k(self) -> None:
+        network = self.make_network(local_hit_mode="search", local_search_k=3)
+
+        response, _ = self.query_peer(network, self.HOLDER, self.ranking[0])
+        self.assertEqual(list(response.searched_doc_ids), self.ranking[:3])
+        self.assertTrue(response.found)
+        missed, _ = self.query_peer(network, self.HOLDER, self.ranking[-1])
+        self.assertFalse(missed.found)
+
+    def test_origin_cache_supplies_start_keys_and_records_results(self) -> None:
+        network = self.make_network(local_hit_mode="search", local_search_k=3)
+        cache = self.give_origin_cache(network, ["doc_5"])
+
+        response, _ = self.query_peer(network, self.HOLDER, self.ranking[0])
+        self.assertEqual(network.peers[self.HOLDER].owned_doc_catalog.start_keys_seen, [["doc_5"]])
+        [(query, peer_id)] = cache.lookups
+        self.assertEqual(peer_id, self.HOLDER)
+        np.testing.assert_array_equal(query, self.query)
+        [(query, peer_id, doc_ids)] = cache.records
+        self.assertEqual((peer_id, doc_ids), (self.HOLDER, response.searched_doc_ids))
+
+    def test_queried_peer_cache_is_not_used(self) -> None:
+        network = self.make_network(local_hit_mode="search")
+        holder_cache = _RecordingStartKeyCache(["doc_5"])
+        network.peers[self.HOLDER].start_key_cache = holder_cache
+
+        self.query_peer(network, self.HOLDER, self.ranking[0])
+        self.assertEqual(network.peers[self.HOLDER].owned_doc_catalog.start_keys_seen, [None])
+        self.assertEqual((holder_cache.lookups, holder_cache.records), ([], []))
+
+    def test_origin_querying_itself_skips_its_cache(self) -> None:
+        network = self.make_network(local_hit_mode="search")
+        cache = self.give_origin_cache(network, ["doc_5"])
+
+        response, _ = self.query_peer(network, self.ORIGIN, self.ranking[0])
+        self.assertEqual(response.searched_doc_ids, ())
+        self.assertEqual((cache.lookups, cache.records), ([], []))
+
+    def test_search_without_cache_starts_from_nothing(self) -> None:
+        network = self.make_network(local_hit_mode="search")
+
+        self.query_peer(network, self.HOLDER, self.ranking[0])
+        self.assertEqual(network.peers[self.HOLDER].owned_doc_catalog.start_keys_seen, [None])
+
+    @unittest.skipIf(catapultpy is None, "catapultpy bindings are not installed")
+    def test_catapult_cache_sends_previous_results_as_start_keys(self) -> None:
+        from src.catapult_start_key_cache import CatapultStartKeyCache
+
+        network = self.make_network(
+            local_hit_mode="search",
+            local_search_k=3,
+            start_key_cache="catapult_buckets",
+            start_key_record_k=2,
+        )
+        self.assertTrue(
+            all(isinstance(peer.start_key_cache, CatapultStartKeyCache) for peer in network.peers.values())
+        )
+
+        self.query_peer(network, self.HOLDER, self.ranking[0])
+        self.query_peer(network, self.HOLDER, self.ranking[0])
+        first, second = network.peers[self.HOLDER].owned_doc_catalog.start_keys_seen
+        self.assertIsNone(first)
+        self.assertEqual(sorted(second), sorted(self.ranking[:2]))
+        self.assertEqual(network.peers[self.HOLDER].start_key_cache.entries, [])
 
 
 if __name__ == "__main__":

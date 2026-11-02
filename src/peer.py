@@ -230,6 +230,21 @@ class RoutedQueryMemory(Protocol):
     def record(self, routed_query: RoutedQuery) -> None: ...
 
 
+class StartKeyCache(Protocol):
+    """A querying peer's memory of what other peers' local searches returned.
+
+    Used with local search on hops: before querying ``peer_id`` the originating
+    peer asks for doc ids of ``peer_id`` to start that peer's search from, and
+    afterwards records what the search returned, including empty results.
+    """
+
+    def start_keys(self, query_embedding: np.ndarray, peer_id: int) -> list[str] | None: ...
+
+    def record(
+        self, query_embedding: np.ndarray, peer_id: int, doc_ids: tuple[str, ...]
+    ) -> None: ...
+
+
 @dataclass(slots=True)
 class LinearRoutedQueryMemory:
     """Exact scan over the most recent ``max_entries`` routed queries.
@@ -283,6 +298,7 @@ class Peer:
     fifo_order: OrderedDict[str, None] = field(default_factory=OrderedDict)
     connections: deque[int] = field(default_factory=deque)
     routed_query_memory: RoutedQueryMemory | None = None
+    start_key_cache: StartKeyCache | None = None
     query_counter: int = 0
 
     def __post_init__(self) -> None:

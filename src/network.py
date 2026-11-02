@@ -18,6 +18,7 @@ from src.peer import (
     PeerResponse,
     Referral,
     RoutedQueryMemory,
+    StartKeyCache,
     VectorComparisonCounts,
 )
 from src.routing import (
@@ -53,6 +54,16 @@ class SimulationConfig:
     catapult_bucket_capacity: int = 40
     catapult_lsh_seed: int = 42
     document_index: str = "linear"
+    # "id": a hop hits if the peer owns the target; "search": only if a top-k
+    # search of the peer's docs returns it.
+    local_hit_mode: str = "id"
+    local_search_k: int = 10
+    # Per-peer cache of other peers' search results, sent back as start keys.
+    start_key_cache: str = "none"
+    start_key_num_hash: int = 8
+    start_key_bucket_capacity: int = 100
+    # Docs recorded per search response; None records all local_search_k.
+    start_key_record_k: int | None = None
     max_owned_docs: int = 0
     profile_search: bool = False
     churn_mode: str = "none"
@@ -88,6 +99,23 @@ class SimulationConfig:
         if self.document_index == "vamana_catapults" and self.execution_mode == "epoch_parallel":
             # Searches cache catapults in the index; forked workers would drop them.
             raise ValueError("document_index='vamana_catapults' requires execution_mode='sequential'")
+        if self.local_hit_mode not in {"id", "search"}:
+            raise ValueError(f"Unsupported local_hit_mode={self.local_hit_mode!r}")
+        if self.local_search_k < 1:
+            raise ValueError("local_search_k must be >= 1")
+        if self.local_hit_mode == "search":
+            if self.execution_mode == "epoch_parallel":
+                # Forked workers bypass _query_peer and would drop start-key cache updates.
+                raise ValueError("local_hit_mode='search' requires execution_mode='sequential'")
+            if self.selection_mode == "random_walk":
+                # Random-walk probes check owned-doc ids and may hold no vectors.
+                raise ValueError("local_hit_mode='search' does not support selection_mode='random_walk'")
+        if self.start_key_cache not in {"none", "catapult_buckets"}:
+            raise ValueError(f"Unsupported start_key_cache={self.start_key_cache!r}")
+        if self.start_key_cache != "none" and self.local_hit_mode != "search":
+            raise ValueError("start_key_cache requires local_hit_mode='search'")
+        if self.start_key_record_k is not None and self.start_key_record_k < 1:
+            raise ValueError("start_key_record_k must be >= 1")
 
 
 @dataclass(frozen=True, slots=True)
@@ -135,6 +163,11 @@ class EmbeddingLookup:
     def get_by_index(self, idx: int) -> np.ndarray:
         return np.asarray(self.embeddings[idx], dtype=np.float32)
 
+    def key_at(self, idx: int) -> str:
+        """Inverse of :meth:`index_of`."""
+
+        return str(self.keys[idx])
+
     def __contains__(self, key: str) -> bool:
         return key in self.index
 
@@ -170,6 +203,7 @@ class ZeroRAGNetwork:
                 max_owned_docs=config.max_owned_docs,
                 routed_query_memory=self._new_routed_query_memory(),
                 owned_doc_catalog=self._new_document_index(),
+                start_key_cache=self._new_start_key_cache(),
             )
             if (
                 self.PROGRESS_LOG_INTERVAL > 0
@@ -301,6 +335,23 @@ class ZeroRAGNetwork:
             catapults_enabled=self.config.document_index == "vamana_catapults",
         )
 
+    def _new_start_key_cache(self) -> StartKeyCache | None:
+        """Build a peer's start-key cache; ``None`` sends no start keys."""
+
+        if self.config.start_key_cache == "none":
+            return None
+        from src.catapult_start_key_cache import CatapultStartKeyCache
+
+        return CatapultStartKeyCache(
+            dim=int(self.query_lookup.embeddings.shape[1]),
+            doc_index_of=self.doc_lookup.index_of,
+            doc_id_at=self.doc_lookup.key_at,
+            record_k=self.config.start_key_record_k or self.config.local_search_k,
+            num_hash=self.config.start_key_num_hash,
+            bucket_capacity=self.config.start_key_bucket_capacity,
+            seed=self.config.catapult_lsh_seed,
+        )
+
     def add_peer(self, peer_id: int) -> Peer:
         peer = self.peers.get(peer_id)
         if peer is None:
@@ -311,6 +362,7 @@ class ZeroRAGNetwork:
                 max_owned_docs=self.config.max_owned_docs,
                 routed_query_memory=self._new_routed_query_memory(),
                 owned_doc_catalog=self._new_document_index(),
+                start_key_cache=self._new_start_key_cache(),
             )
             self.peers[peer_id] = peer
         self.active_peer_ids.add(peer_id)
@@ -580,7 +632,12 @@ class ZeroRAGNetwork:
             query_embedding,
             comparison_counts=comparison_counts,
         )
-        return self.peers[peer_id].respond_to_query(
+        allow_local_hit = peer_id != original_peer_id
+        searches = allow_local_hit and self.config.local_hit_mode == "search"
+        # The originating peer seeds the search from what this peer returned before.
+        cache = self.peers[original_peer_id].start_key_cache if searches else None
+        start_keys = cache.start_keys(query_embedding, peer_id) if cache is not None else None
+        response = self.peers[peer_id].respond_to_query(
             query_embedding=query_embedding,
             query_index=query_index,
             target_doc_id=target_doc_id,
@@ -589,11 +646,16 @@ class ZeroRAGNetwork:
             similarity_threshold=self.config.similarity_threshold,
             resolve_query_embedding=self.query_lookup.get_by_index,
             replica_referrals=replica_referrals,
-            allow_local_hit=peer_id != original_peer_id,
+            allow_local_hit=allow_local_hit,
             use_routed_query_memory=self.config.routing_mode == "semantic_query_memory",
             comparison_counts=comparison_counts,
             relevant_doc_ids=relevant_doc_ids,
+            local_search_k=self.config.local_search_k if searches else None,
+            start_keys=start_keys,
         )
+        if cache is not None:
+            cache.record(query_embedding, peer_id, response.searched_doc_ids)
+        return response
 
     def _run_random_user_probe(
         self,
