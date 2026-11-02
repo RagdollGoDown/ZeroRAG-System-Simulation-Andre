@@ -10,7 +10,7 @@ REPO_ROOT = Path(__file__).resolve().parents[1]
 if str(REPO_ROOT) not in sys.path:
     sys.path.insert(0, str(REPO_ROOT))
 
-from src.peer import DocumentCatalog, VectorComparisonCounts
+from src.peer import DocumentCatalog, Peer, VectorComparisonCounts
 
 try:
     import catapultpy  # noqa: F401
@@ -129,6 +129,90 @@ class CatapultGraphTopKTests(unittest.TestCase):
         for row in range(0, len(vectors), 20):
             results, _ = _top_k(index, vectors[row], 1, start_keys=[f"doc_{row}"])
             self.assertEqual(results[0][0], f"doc_{row}")
+
+
+def _make_peer(vectors: np.ndarray, **kwargs) -> Peer:
+    peer = Peer(peer_id=1, **kwargs)
+    for row, vector in enumerate(vectors):
+        peer.add_owned_doc(f"doc_{row}", vector)
+    return peer
+
+
+def _respond(peer: Peer, query: np.ndarray, target_doc_id: str, **kwargs):
+    counts = VectorComparisonCounts()
+    response = peer.compute_query_response(
+        query_embedding=query,
+        query_index=0,
+        target_doc_id=target_doc_id,
+        original_peer_id=0,
+        referral_limit=3,
+        similarity_threshold=0.0,
+        resolve_query_embedding=lambda _: query,
+        use_routed_query_memory=False,
+        comparison_counts=counts,
+        **kwargs,
+    ).response
+    return response, counts
+
+
+class PeerLocalSearchResponseTests(unittest.TestCase):
+    def setUp(self) -> None:
+        rng = np.random.default_rng(6)
+        self.vectors = _unit_rows(rng, 30)
+        self.query = _unit_rows(rng, 1)[0]
+        self.ranking = _brute_force_ids(self.vectors, self.query, 30)
+        self.peer = _make_peer(self.vectors)
+
+    def test_id_check_is_unchanged_without_local_search_k(self) -> None:
+        response, counts = _respond(self.peer, self.query, self.ranking[-1])
+        self.assertTrue(response.found)
+        self.assertEqual(response.searched_doc_ids, ())
+        self.assertEqual(counts.local_doc_vector_comparisons, 30)
+
+    def test_search_returns_top_k_and_counts_once(self) -> None:
+        response, counts = _respond(self.peer, self.query, self.ranking[0], local_search_k=5)
+        self.assertEqual(list(response.searched_doc_ids), self.ranking[:5])
+        self.assertTrue(response.found)
+        self.assertEqual(response.found_doc_id, self.ranking[0])
+        self.assertEqual(counts.local_doc_vector_comparisons, 30)
+
+    def test_owned_doc_outside_top_k_is_not_a_hit(self) -> None:
+        response, _ = _respond(self.peer, self.query, self.ranking[-1], local_search_k=5)
+        self.assertFalse(response.found)
+        self.assertIsNone(response.found_doc_id)
+
+    def test_relevant_docs_are_limited_to_searched_docs(self) -> None:
+        relevant = frozenset({self.ranking[1], self.ranking[-1]})
+        response, _ = _respond(
+            self.peer, self.query, self.ranking[1], local_search_k=5, relevant_doc_ids=relevant
+        )
+        self.assertEqual(response.found_relevant_doc_ids, (self.ranking[1],))
+
+    def test_originating_peer_does_not_search(self) -> None:
+        response, counts = _respond(
+            self.peer, self.query, self.ranking[0], local_search_k=5, allow_local_hit=False
+        )
+        self.assertFalse(response.found)
+        self.assertEqual(response.searched_doc_ids, ())
+        self.assertEqual(counts.local_doc_vector_comparisons, 0)
+
+    @unittest.skipIf(catapultpy is None, "catapultpy bindings are not installed")
+    def test_start_keys_reach_the_document_index(self) -> None:
+        from src.catapult_document_index import CatapultGraphDocumentIndex
+
+        vectors = _unit_rows(np.random.default_rng(7), 200)
+        peer = _make_peer(
+            vectors,
+            owned_doc_catalog=CatapultGraphDocumentIndex(
+                graph_min_size=GRAPH_MIN_SIZE, search_beam_width=1
+            ),
+        )
+        for row in range(0, len(vectors), 20):
+            response, _ = _respond(
+                peer, vectors[row], f"doc_{row}", local_search_k=1, start_keys=[f"doc_{row}"]
+            )
+            self.assertEqual(response.searched_doc_ids, (f"doc_{row}",))
+            self.assertTrue(response.found)
 
 
 if __name__ == "__main__":

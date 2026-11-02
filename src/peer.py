@@ -2,7 +2,7 @@ from __future__ import annotations
 
 from collections import OrderedDict, deque
 from dataclasses import dataclass, field
-from typing import Callable, Protocol
+from typing import Callable, Collection, Protocol
 
 import numpy as np
 
@@ -200,6 +200,8 @@ class PeerResponse:
     found_doc_id: str | None
     referrals: list[Referral]
     found_relevant_doc_ids: tuple[str, ...] = ()
+    # Top-k owned docs from a local search, closest first; empty when no search ran.
+    searched_doc_ids: tuple[str, ...] = ()
 
 
 @dataclass(slots=True)
@@ -411,6 +413,8 @@ class Peer:
         use_routed_query_memory: bool = True,
         comparison_counts: VectorComparisonCounts | None = None,
         relevant_doc_ids: frozenset[str] | set[str] | None = None,
+        local_search_k: int | None = None,
+        start_keys: list[str] | None = None,
     ) -> PeerResponse:
         computation = self.compute_query_response(
             query_embedding=query_embedding,
@@ -425,6 +429,8 @@ class Peer:
             use_routed_query_memory=use_routed_query_memory,
             comparison_counts=comparison_counts,
             relevant_doc_ids=relevant_doc_ids,
+            local_search_k=local_search_k,
+            start_keys=start_keys,
         )
         if computation.routed_query is not None:
             self.record_routed_query(computation.routed_query)
@@ -445,15 +451,42 @@ class Peer:
         use_routed_query_memory: bool = True,
         comparison_counts: VectorComparisonCounts | None = None,
         relevant_doc_ids: frozenset[str] | set[str] | None = None,
+        local_search_k: int | None = None,
+        start_keys: list[str] | None = None,
     ) -> PeerQueryComputation:
-        if allow_local_hit and comparison_counts is not None:
-            comparison_counts.local_doc_vector_comparisons += self.owned_doc_catalog.size
-        found = allow_local_hit and self.has_doc(target_doc_id)
+        """Answer a routed query.
+
+        With ``local_search_k=None`` a local hit is an exact id check, counted
+        as a scan of every owned doc. Otherwise the peer searches its owned docs
+        for the ``local_search_k`` closest (seeded with ``start_keys``), only
+        docs that search returns count as hits, and the search counts its own
+        comparisons.
+        """
+        found = False
         found_relevant_doc_ids: tuple[str, ...] = ()
-        if allow_local_hit and relevant_doc_ids:
-            found_relevant_doc_ids = tuple(
-                sorted(doc_id for doc_id in relevant_doc_ids if doc_id in self.owned_docs)
-            )
+        searched_doc_ids: tuple[str, ...] = ()
+        if allow_local_hit:
+            if local_search_k is None:
+                if comparison_counts is not None:
+                    comparison_counts.local_doc_vector_comparisons += self.owned_doc_catalog.size
+                found = self.has_doc(target_doc_id)
+                hit_doc_ids: Collection[str] = self.owned_docs
+            else:
+                searched_doc_ids = tuple(
+                    doc_id
+                    for doc_id, _ in self.owned_doc_catalog.top_k(
+                        query_embedding,
+                        k=local_search_k,
+                        start_keys=start_keys,
+                        comparison_counts=comparison_counts,
+                    )
+                )
+                found = target_doc_id in searched_doc_ids
+                hit_doc_ids = searched_doc_ids
+            if relevant_doc_ids:
+                found_relevant_doc_ids = tuple(
+                    sorted(doc_id for doc_id in relevant_doc_ids if doc_id in hit_doc_ids)
+                )
         replica_referrals = replica_referrals or []
         routed_referrals: list[Referral] = []
         if use_routed_query_memory:
@@ -484,6 +517,7 @@ class Peer:
                 found_doc_id=target_doc_id if found else None,
                 referrals=referrals,
                 found_relevant_doc_ids=found_relevant_doc_ids,
+                searched_doc_ids=searched_doc_ids,
             ),
             routed_query=routed_query,
         )
