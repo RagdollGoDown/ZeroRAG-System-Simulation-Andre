@@ -27,6 +27,7 @@ sys.path.insert(0, str(Path(__file__).resolve().parent))
 from src.data_root import resolve_dataset_dir
 from src.dataset import (
     AMAZON_EVENTS_FIELDNAMES,
+    RELEVANT_DOC_IDS_BY_QID_FILENAME,
     SEARCHABLE_QUERY_FIELDNAMES,
     synthetic_timestamp_for_index,
 )
@@ -60,6 +61,7 @@ from src.synthetic_dataset import (
     nearest_doc_stats,
     parse_sigma_values,
     percentile_summary,
+    qid_for_query_key,
     query_key_for_id,
     sample_noisy_vectors,
     sample_unit_vectors,
@@ -505,6 +507,64 @@ def _write_peer_future_docs(
     return summary
 
 
+def _write_relevant_docs_by_qid(
+    *,
+    output_path: Path,
+    query_keys_path: Path,
+    query_embeddings_path: Path,
+    doc_embeddings_path: Path,
+    retained_doc_ids: list[str],
+    retained_doc_indices: np.ndarray,
+    owners_by_doc_index: dict[int, set[int]],
+    queries_per_user: int,
+    top_k: int,
+    batch_size: int,
+) -> dict[str, object]:
+    """Write each query's exact top-k docs that it can find on another peer.
+
+    Scores use the written float16 embeddings, so the ranking matches an exact
+    scan at run time, drift-overridden queries included. A doc whose only
+    seeded owner is the querier is skipped, since the querier's own copy never
+    counts. Docs with no seeded owner (drift-topic docs, injected at run time)
+    are kept. Each list is ordered best first.
+    """
+
+    query_keys = np.load(query_keys_path, mmap_mode="r")
+    query_embeddings = np.load(query_embeddings_path, mmap_mode="r")
+    doc_embeddings_t = np.asarray(np.load(doc_embeddings_path, mmap_mode="r"), dtype=np.float32).T
+    sole_columns_by_user: dict[int, list[int]] = defaultdict(list)
+    for column, doc_index in enumerate(retained_doc_indices):
+        owners = owners_by_doc_index.get(int(doc_index), set())
+        if len(owners) == 1:
+            sole_columns_by_user[next(iter(owners))].append(column)
+
+    k = min(top_k, doc_embeddings_t.shape[1])
+    payload: dict[str, list[str]] = {}
+    short_list_count = 0
+    for start in range(0, query_keys.shape[0], batch_size):
+        end = min(start + batch_size, query_keys.shape[0])
+        qids = [qid_for_query_key(str(key)) for key in query_keys[start:end]]
+        sims = np.asarray(query_embeddings[start:end], dtype=np.float32) @ doc_embeddings_t
+        for row, qid in enumerate(qids):
+            sole_columns = sole_columns_by_user.get(qid // queries_per_user)
+            if sole_columns:
+                sims[row, sole_columns] = -np.inf
+        top = np.argpartition(-sims, k - 1, axis=1)[:, :k]
+        top_sims = np.take_along_axis(sims, top, axis=1)
+        ranked = np.take_along_axis(top, np.argsort(-top_sims, axis=1, kind="stable"), axis=1)
+        for row, qid in enumerate(qids):
+            columns = [int(column) for column in ranked[row] if np.isfinite(sims[row, column])]
+            short_list_count += int(len(columns) < top_k)
+            payload[str(qid)] = [retained_doc_ids[column] for column in columns]
+    _write_json_gz(output_path, payload)
+    return {
+        "output_path": str(output_path),
+        "top_k": top_k,
+        "query_count": len(payload),
+        "short_list_count": short_list_count,
+    }
+
+
 def _write_drift_owner_injections(
     *,
     output_path: Path,
@@ -798,6 +858,7 @@ def precompute_synthetic_artifacts(
     drift_start_fraction: float = 0.0,
     drift_end_fraction: float = 1.0,
     drift_probability: float = 0.0,
+    relevant_top_k: int = DEFAULT_TOP_K,
 ) -> dict[str, object]:
     if data_dir is None:
         data_dir = resolve_dataset_dir("synthetic")
@@ -834,6 +895,8 @@ def precompute_synthetic_artifacts(
         raise ValueError("drift_end_fraction must be >= drift_start_fraction")
     if not 0.0 <= drift_probability <= 1.0:
         raise ValueError("drift_probability must be in [0, 1]")
+    if relevant_top_k < 0:
+        raise ValueError("relevant_top_k must be >= 0")
 
     config = SyntheticConfig(
         topic_count=topic_count,
@@ -994,6 +1057,25 @@ def precompute_synthetic_artifacts(
         drift_end_fraction=drift_end_fraction,
         drift_probability=drift_probability,
     )
+    relevant_docs_summary = None
+    if relevant_top_k > 0:
+        relevant_docs_summary = _write_relevant_docs_by_qid(
+            output_path=data_dir / RELEVANT_DOC_IDS_BY_QID_FILENAME,
+            query_keys_path=Path(query_artifacts["query_keys_path"]),
+            query_embeddings_path=Path(query_artifacts["query_embeddings_path"]),
+            doc_embeddings_path=Path(doc_artifacts["doc_embeddings_path"]),
+            retained_doc_ids=doc_artifacts["retained_doc_ids"],
+            retained_doc_indices=doc_artifacts["retained_doc_indices"],
+            owners_by_doc_index=owners_by_doc_index,
+            queries_per_user=config.queries_per_user,
+            top_k=relevant_top_k,
+            batch_size=nearest_batch_size,
+        )
+        print(
+            "[synthetic-precompute] wrote exact top-"
+            f"{relevant_top_k} relevant docs for {relevant_docs_summary['query_count']:,} queries",
+            flush=True,
+        )
     retained_peer_ids = sorted(
         {int(qid) // config.queries_per_user for qid in np.flatnonzero(retained_event_mask)}
     )
@@ -1089,6 +1171,7 @@ def precompute_synthetic_artifacts(
         "recommended_sigma": sweep_payload.get("recommended_sigma") if sweep_payload else None,
         "manifest_path": str(manifest_path),
         "peer_future_docs_summary": peer_summary,
+        "relevant_docs_summary": relevant_docs_summary,
         "events_path": query_artifacts["events_path"],
         "randomized_events_path": query_artifacts["randomized_events_path"],
         "searchable_queries_path": query_artifacts["searchable_queries_path"],
@@ -1156,6 +1239,15 @@ def _build_parser() -> argparse.ArgumentParser:
     parser.add_argument("--drift-start-fraction", type=float, default=0.0)
     parser.add_argument("--drift-end-fraction", type=float, default=1.0)
     parser.add_argument("--drift-probability", type=float, default=0.0)
+    parser.add_argument(
+        "--relevant-top-k",
+        type=int,
+        default=DEFAULT_TOP_K,
+        help=(
+            "Write each query's exact top-k docs owned by another peer to "
+            f"{RELEVANT_DOC_IDS_BY_QID_FILENAME}; 0 disables"
+        ),
+    )
     return parser
 
 
@@ -1197,6 +1289,7 @@ def main() -> None:
         drift_start_fraction=args.drift_start_fraction,
         drift_end_fraction=args.drift_end_fraction,
         drift_probability=args.drift_probability,
+        relevant_top_k=args.relevant_top_k,
     )
 
 

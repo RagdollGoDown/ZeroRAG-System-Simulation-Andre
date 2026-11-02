@@ -151,6 +151,63 @@ class SyntheticPrecomputeTests(unittest.TestCase):
             self.assertEqual(sidecar[event.qid], expected_searchable)
             self.assertEqual(event.searchable, expected_searchable)
 
+    def test_relevant_docs_are_exact_top_k_owned_by_another_peer(self) -> None:
+        from precompute_synthetic import precompute_synthetic_artifacts
+        from src.dataset import RELEVANT_DOC_IDS_BY_QID_FILENAME, load_relevant_doc_ids_by_qid
+
+        data_dir = resolve_dataset_dir("synthetic")
+        summary = precompute_synthetic_artifacts(
+            data_dir=data_dir,
+            topic_count=3,
+            docs_per_topic=8,
+            user_count=6,
+            queries_per_user=20,
+            dirichlet_alpha=0.3,
+            embedding_dim=16,
+            sigma=0.05,
+            random_seed=11,
+            min_target_count=1,
+            run_sweep=False,
+            nearest_batch_size=4,
+            user_batch_size=2,
+            relevant_top_k=3,
+        )
+
+        relevant_path = data_dir / RELEVANT_DOC_IDS_BY_QID_FILENAME
+        self.assertEqual(summary["relevant_docs_summary"]["output_path"], str(relevant_path))
+        with gzip.open(relevant_path, "rt", encoding="utf-8") as handle:
+            ranked_by_qid = {int(qid): docs for qid, docs in json.load(handle).items()}
+        self.assertEqual(
+            {qid: frozenset(docs) for qid, docs in ranked_by_qid.items()},
+            load_relevant_doc_ids_by_qid(relevant_path),
+        )
+
+        manifest = json.loads((data_dir / "embeddings" / "manifest.json").read_text(encoding="utf-8"))
+        doc_keys = [str(value) for value in np.load(manifest["doc_keys_path"]).tolist()]
+        doc_vectors = np.asarray(np.load(manifest["doc_embeddings_path"]), dtype=np.float32)
+        query_keys = [str(value) for value in np.load(manifest["query_keys_path"]).tolist()]
+        query_vectors = np.asarray(np.load(manifest["query_embeddings_path"]), dtype=np.float32)
+        with gzip.open(data_dir / SYNTHETIC_PEER_FUTURE_DOCS_FILENAME, "rt", encoding="utf-8") as handle:
+            peer_docs = json.load(handle)
+        owners_by_doc: dict[str, set[int]] = defaultdict(set)
+        for peer_id, doc_ids in peer_docs.items():
+            for doc_id in doc_ids:
+                owners_by_doc[doc_id].add(int(peer_id))
+
+        self.assertEqual(len(ranked_by_qid), len(query_keys))
+        for query_key, query_vector in zip(query_keys, query_vectors):
+            qid = int(query_key.removeprefix("q_"))
+            user_id = qid // 20
+            scores = doc_vectors @ query_vector
+            candidates = [
+                (float(scores[column]), doc_id)
+                for column, doc_id in enumerate(doc_keys)
+                if owners_by_doc[doc_id] - {user_id}
+            ]
+            candidates.sort(key=lambda item: -item[0])
+            expected = [doc_id for _score, doc_id in candidates[:3]]
+            self.assertEqual(ranked_by_qid[qid], expected)
+
     def test_capped_topic_assignment_never_replaces_overflow_draws(self) -> None:
         from precompute_synthetic import precompute_synthetic_artifacts
 

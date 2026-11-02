@@ -79,6 +79,10 @@ def query_key_for_id(qid: int, *, width: int) -> str:
     return f"q_{qid:0{width}d}"
 
 
+def qid_for_query_key(query_key: str) -> int:
+    return int(query_key.removeprefix("q_"))
+
+
 def fixed_width_for_count(count: int, *, minimum: int = 6) -> int:
     return max(minimum, len(str(max(0, count - 1))))
 
