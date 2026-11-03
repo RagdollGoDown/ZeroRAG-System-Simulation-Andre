@@ -204,13 +204,17 @@ def _default_seeded_peer_docs_path(*, dataset: str, amazon_category: str | None)
     return resolve_dataset_dir("aol") / "peer_future_doc_ids.json.gz"
 
 
+# Datasets with a qid -> relevant doc ids file for retrieval_mode=multi_relevant.
+MULTI_RELEVANT_DATASETS = frozenset({"amazon", "synthetic"})
+
+
 def _default_relevant_docs_by_qid_path(*, dataset: str, amazon_category: str | None) -> Path | None:
-    if dataset != "amazon":
+    if dataset not in MULTI_RELEVANT_DATASETS:
         return None
     from src.data_root import resolve_dataset_dir
     from src.dataset import RELEVANT_DOC_IDS_BY_QID_FILENAME
 
-    return resolve_dataset_dir("amazon", amazon_category) / RELEVANT_DOC_IDS_BY_QID_FILENAME
+    return resolve_dataset_dir(dataset, amazon_category) / RELEVANT_DOC_IDS_BY_QID_FILENAME
 
 
 def _git_commit_or_none() -> str | None:
@@ -709,13 +713,15 @@ def main() -> None:
         default=os.environ.get("LOW_COORD_DHT_RETRIEVAL_MODE"),
         help=(
             "Retrieval/evaluation objective. Defaults to multi_relevant for "
-            "Amazon seeded runs and single_target otherwise."
+            "Amazon seeded runs and single_target otherwise. multi_relevant also "
+            "works for synthetic seeded runs, scored against the exact top-k "
+            "written by precompute_synthetic.py --relevant-top-k"
         ),
     )
     parser.add_argument(
         "--relevant-docs-by-qid",
         default=os.environ.get("LOW_COORD_DHT_RELEVANT_DOCS_BY_QID"),
-        help="Amazon multi_relevant JSON(.gz) mapping qid -> relevant doc ids",
+        help="multi_relevant JSON(.gz) mapping qid -> relevant doc ids (Amazon or synthetic)",
     )
     parser.add_argument(
         "--topology-mode",
@@ -953,10 +959,10 @@ def main() -> None:
             else "single_target"
         )
     if retrieval_mode == "multi_relevant" and not (
-        args.dataset == "amazon" and args.scenario in SEEDED_SCENARIOS
+        args.dataset in MULTI_RELEVANT_DATASETS and args.scenario in SEEDED_SCENARIOS
     ):
         raise SystemExit(
-            "retrieval_mode=multi_relevant is only supported for Amazon seeded runs"
+            "retrieval_mode=multi_relevant is only supported for Amazon and synthetic seeded runs"
         )
 
     run_id = str(uuid.uuid4())
