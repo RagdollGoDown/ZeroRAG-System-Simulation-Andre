@@ -51,6 +51,28 @@ def _rank_referrals(referrals: list[Referral]) -> list[Referral]:
     return sorted(referrals, key=lambda item: (-item.similarity, item.peer_id))
 
 
+def _single_target_result(
+    *,
+    cycles_used: int,
+    termination_reason: str,
+    queried_peer_ids: list[int],
+    successful_peer_id: int | None,
+    requests_until_found: int | None,
+    best_known_peer_id: Callable[[], int | None],
+) -> SearchResult:
+    return SearchResult(
+        cycles_used=cycles_used,
+        result_symbol="+" if successful_peer_id is not None else "-",
+        termination_reason=termination_reason,
+        queried_peer_ids=queried_peer_ids,
+        successful_peer_id=successful_peer_id,
+        best_known_peer_id=(
+            successful_peer_id if successful_peer_id is not None else best_known_peer_id()
+        ),
+        requests_until_first_relevant=requests_until_found,
+    )
+
+
 def run_best_first_search(
     *,
     querier_peer_id: int,
@@ -59,11 +81,30 @@ def run_best_first_search(
     query_peer: Callable[[int], PeerResponse],
     select_next: Callable[[list[Referral]], Referral] = _similarity_select,
     best_known: Callable[[dict[int, Referral]], int | None] = _similarity_best_known,
+    stop_on_found: bool = True,
 ) -> SearchResult:
+    """Best-first walk for one target doc.
+
+    With ``stop_on_found=False`` the walk keeps going after the target is found
+    and only ends on an empty frontier or ``max_cycles``, as in the paper's
+    Algorithm 1; the first peer that held the target stays the successful one.
+    """
+
     candidate_list: dict[int, Referral] = {}
     queried_peer_ids: list[int] = []
     queried_set: set[int] = set()
     successful_peer_id: int | None = None
+    requests_until_found: int | None = None
+
+    def result(termination_reason: str) -> SearchResult:
+        return _single_target_result(
+            cycles_used=len(queried_peer_ids),
+            termination_reason=termination_reason,
+            queried_peer_ids=queried_peer_ids,
+            successful_peer_id=successful_peer_id,
+            requests_until_found=requests_until_found,
+            best_known_peer_id=lambda: best_known(candidate_list),
+        )
 
     current_peer_id = querier_peer_id
     while len(queried_peer_ids) < max_cycles:
@@ -74,39 +115,24 @@ def run_best_first_search(
         for referral in response.referrals:
             _merge_candidate(candidate_list, referral)
 
-        if response.found and response.found_doc_id == target_doc_id:
+        if (
+            successful_peer_id is None
+            and response.found
+            and response.found_doc_id == target_doc_id
+        ):
             successful_peer_id = current_peer_id
-            return SearchResult(
-                cycles_used=len(queried_peer_ids),
-                result_symbol="+",
-                termination_reason="found",
-                queried_peer_ids=queried_peer_ids,
-                successful_peer_id=successful_peer_id,
-                best_known_peer_id=successful_peer_id,
-            )
+            requests_until_found = len(queried_peer_ids)
+            if stop_on_found:
+                return result("found")
 
         unqueried = [
             referral for peer_id, referral in candidate_list.items() if peer_id not in queried_set
         ]
         if not unqueried:
-            return SearchResult(
-                cycles_used=len(queried_peer_ids),
-                result_symbol="-",
-                termination_reason="exhausted",
-                queried_peer_ids=queried_peer_ids,
-                successful_peer_id=None,
-                best_known_peer_id=best_known(candidate_list),
-            )
+            return result("exhausted")
         current_peer_id = select_next(unqueried).peer_id
 
-    return SearchResult(
-        cycles_used=len(queried_peer_ids),
-        result_symbol="-",
-        termination_reason="cap",
-        queried_peer_ids=queried_peer_ids,
-        successful_peer_id=None,
-        best_known_peer_id=best_known(candidate_list),
-    )
+    return result("cap")
 
 
 def run_best_first_multi_relevant_search(
@@ -187,16 +213,34 @@ def run_fanout_search(
     fanout: int,
     query_peer: Callable[[int], PeerResponse],
     best_known: Callable[[dict[int, Referral]], int | None] = _similarity_best_known,
+    stop_on_found: bool = True,
 ) -> SearchResult:
+    """Round-based fanout search for one target doc.
+
+    ``stop_on_found`` works as in :func:`run_best_first_search`; the round in
+    which the target is found always completes.
+    """
+
     candidate_list: dict[int, Referral] = {}
     queried_peer_ids: list[int] = []
     queried_set: set[int] = set()
     current_round_peer_ids = [querier_peer_id]
     rounds_used = -1
+    found_peer_id: int | None = None
+    requests_until_found: int | None = None
+
+    def result(termination_reason: str) -> SearchResult:
+        return _single_target_result(
+            cycles_used=rounds_used,
+            termination_reason=termination_reason,
+            queried_peer_ids=queried_peer_ids,
+            successful_peer_id=found_peer_id,
+            requests_until_found=requests_until_found,
+            best_known_peer_id=lambda: best_known(candidate_list),
+        )
 
     while rounds_used < max_cycles and current_round_peer_ids:
         rounds_used += 1
-        found_peer_id: int | None = None
 
         for current_peer_id in current_round_peer_ids:
             response = query_peer(current_peer_id)
@@ -212,42 +256,22 @@ def run_fanout_search(
                 and response.found_doc_id == target_doc_id
             ):
                 found_peer_id = current_peer_id
+                requests_until_found = len(queried_peer_ids)
 
-        if found_peer_id is not None:
-            return SearchResult(
-                cycles_used=rounds_used,
-                result_symbol="+",
-                termination_reason="found",
-                queried_peer_ids=queried_peer_ids,
-                successful_peer_id=found_peer_id,
-                best_known_peer_id=found_peer_id,
-            )
+        if found_peer_id is not None and stop_on_found:
+            return result("found")
 
         unqueried = [
             referral for peer_id, referral in candidate_list.items() if peer_id not in queried_set
         ]
         if not unqueried:
-            return SearchResult(
-                cycles_used=rounds_used,
-                result_symbol="-",
-                termination_reason="exhausted",
-                queried_peer_ids=queried_peer_ids,
-                successful_peer_id=None,
-                best_known_peer_id=best_known(candidate_list),
-            )
+            return result("exhausted")
 
         current_round_peer_ids = [
             referral.peer_id for referral in _rank_referrals(unqueried)[: max(fanout, 1)]
         ]
 
-    return SearchResult(
-        cycles_used=rounds_used,
-        result_symbol="-",
-        termination_reason="cap",
-        queried_peer_ids=queried_peer_ids,
-        successful_peer_id=None,
-        best_known_peer_id=best_known(candidate_list),
-    )
+    return result("cap")
 
 
 def run_fanout_multi_relevant_search(

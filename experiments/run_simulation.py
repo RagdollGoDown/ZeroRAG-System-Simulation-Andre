@@ -626,6 +626,16 @@ def main() -> None:
         ),
     )
     parser.add_argument(
+        "--search-budget",
+        choices=("until_found", "full"),
+        default="until_found",
+        help=(
+            "Single-target searches stop when the target is found ('until_found') "
+            "or always spend the --max-cycles budget ('full', as in the paper's "
+            "Algorithm 1). requests_until_first_relevant records when it was found"
+        ),
+    )
+    parser.add_argument(
         "--local-hit-mode",
         choices=("id", "search"),
         default="id",
@@ -1061,6 +1071,7 @@ def main() -> None:
         catapult_bucket_capacity=args.catapult_bucket_capacity,
         catapult_lsh_seed=args.catapult_lsh_seed,
         document_index=args.document_index,
+        search_budget=args.search_budget,
         local_hit_mode=args.local_hit_mode,
         local_search_k=args.local_search_k,
         start_key_cache=args.start_key_cache,
@@ -1260,6 +1271,7 @@ def main() -> None:
             "catapult_bucket_capacity": config.catapult_bucket_capacity,
             "catapult_lsh_seed": config.catapult_lsh_seed,
             "document_index": config.document_index,
+            "search_budget": config.search_budget,
             "local_hit_mode": config.local_hit_mode,
             "local_search_k": config.local_search_k,
             "start_key_cache": config.start_key_cache,

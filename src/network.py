@@ -72,6 +72,9 @@ class SimulationConfig:
     profile_search: bool = False
     churn_mode: str = "none"
     retrieval_mode: str = "single_target"
+    # Single-target searches stop at the target ('until_found') or spend the
+    # whole max_cycles budget ('full', as in the paper's Algorithm 1).
+    search_budget: str = "until_found"
     external_acquisition_probability: float = 0.0
     relevant_doc_ids_by_qid: dict[int, frozenset[str]] = field(default_factory=dict)
 
@@ -94,6 +97,8 @@ class SimulationConfig:
             raise ValueError(f"Unsupported churn_mode={self.churn_mode!r}")
         if self.retrieval_mode not in {"single_target", "multi_relevant"}:
             raise ValueError(f"Unsupported retrieval_mode={self.retrieval_mode!r}")
+        if self.search_budget not in {"until_found", "full"}:
+            raise ValueError(f"Unsupported search_budget={self.search_budget!r}")
         if not 0.0 <= self.external_acquisition_probability <= 1.0:
             raise ValueError("external_acquisition_probability must be between 0 and 1")
         if self.routed_query_memory not in {"linear", "catapult_buckets"}:
@@ -705,6 +710,7 @@ class ZeroRAGNetwork:
         retrieved: set[str] = set()
         contributing: set[int] = set()
         requests_until_first: int | None = None
+        successful_peer_id: int | None = None
         for peer_id in (int(value) for value in sampled.tolist()):
             queried_peer_ids.append(peer_id)
             if relevant_doc_ids is not None:
@@ -715,15 +721,19 @@ class ZeroRAGNetwork:
                     retrieved.update(found_docs)
                     contributing.add(peer_id)
                 continue
-            if self.peers[peer_id].has_doc(target_doc_id):
-                return SearchResult(
-                    cycles_used=len(queried_peer_ids),
-                    result_symbol="+",
-                    termination_reason="found",
-                    queried_peer_ids=queried_peer_ids,
-                    successful_peer_id=peer_id,
-                    best_known_peer_id=peer_id,
-                )
+            if successful_peer_id is None and self.peers[peer_id].has_doc(target_doc_id):
+                successful_peer_id = peer_id
+                requests_until_first = len(queried_peer_ids)
+                if self.config.search_budget == "until_found":
+                    return SearchResult(
+                        cycles_used=len(queried_peer_ids),
+                        result_symbol="+",
+                        termination_reason="found",
+                        queried_peer_ids=queried_peer_ids,
+                        successful_peer_id=peer_id,
+                        best_known_peer_id=peer_id,
+                        requests_until_first_relevant=requests_until_first,
+                    )
 
         termination_reason = "cap" if total_active - 1 > sample_size else "exhausted"
         if relevant_doc_ids is not None:
@@ -740,11 +750,12 @@ class ZeroRAGNetwork:
             )
         return SearchResult(
             cycles_used=len(queried_peer_ids),
-            result_symbol="-",
+            result_symbol="+" if successful_peer_id is not None else "-",
             termination_reason=termination_reason,
             queried_peer_ids=queried_peer_ids,
-            successful_peer_id=None,
-            best_known_peer_id=None,
+            successful_peer_id=successful_peer_id,
+            best_known_peer_id=successful_peer_id,
+            requests_until_first_relevant=requests_until_first,
         )
 
     def process_event(self, event: QueryEvent, metrics: MetricsTracker) -> None:
@@ -842,6 +853,7 @@ class ZeroRAGNetwork:
                     max_cycles=self.config.max_cycles,
                     fanout=self.config.fanout,
                     query_peer=query_peer,
+                    stop_on_found=self.config.search_budget == "until_found",
                 )
             else:
                 search_result = run_best_first_search(
@@ -849,6 +861,7 @@ class ZeroRAGNetwork:
                     target_doc_id=event.clicked_doc_id,
                     max_cycles=self.config.max_cycles,
                     query_peer=query_peer,
+                    stop_on_found=self.config.search_budget == "until_found",
                 )
         if self.config.profile_search:
             elapsed = time.perf_counter() - search_started_at
@@ -888,9 +901,8 @@ class ZeroRAGNetwork:
                     if is_multi_relevant and available_relevant_doc_ids
                     else 0.0
                 ),
-                requests_until_first_relevant=(
-                    search_result.requests_until_first_relevant if is_multi_relevant else None
-                ),
+                # Single target: peers queried until the target was found.
+                requests_until_first_relevant=search_result.requests_until_first_relevant,
             )
         )
         connect_peer_id = None

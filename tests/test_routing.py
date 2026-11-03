@@ -11,6 +11,7 @@ if str(REPO_ROOT) not in sys.path:
 from src.peer import PeerResponse, Referral
 from src.routing import (
     run_best_first_multi_relevant_search,
+    run_best_first_search,
     run_fanout_multi_relevant_search,
     run_fanout_search,
 )
@@ -39,6 +40,87 @@ def _ref(peer_id: int, similarity: float) -> Referral:
         similarity=similarity,
         source="test",
     )
+
+
+class SearchBudgetTests(unittest.TestCase):
+    def setUp(self) -> None:
+        # Peer 2 holds the target; 3 also holds it; 4 is reachable after both.
+        self.responses = {
+            1: _response(1, referrals=[_ref(2, 0.9)]),
+            2: _response(2, found=True, referrals=[_ref(3, 0.8)]),
+            3: _response(3, found=True, referrals=[_ref(4, 0.7)]),
+            4: _response(4),
+        }
+
+    def test_best_first_stops_on_found_by_default(self) -> None:
+        result = run_best_first_search(
+            querier_peer_id=1,
+            target_doc_id="target",
+            max_cycles=10,
+            query_peer=self.responses.__getitem__,
+        )
+
+        self.assertEqual(result.queried_peer_ids, [1, 2])
+        self.assertEqual(result.termination_reason, "found")
+        self.assertEqual(result.requests_until_first_relevant, 2)
+
+    def test_best_first_full_budget_keeps_first_finder(self) -> None:
+        result = run_best_first_search(
+            querier_peer_id=1,
+            target_doc_id="target",
+            max_cycles=10,
+            query_peer=self.responses.__getitem__,
+            stop_on_found=False,
+        )
+
+        self.assertEqual(result.queried_peer_ids, [1, 2, 3, 4])
+        self.assertEqual(result.result_symbol, "+")
+        self.assertEqual(result.termination_reason, "exhausted")
+        self.assertEqual(result.successful_peer_id, 2)
+        self.assertEqual(result.best_known_peer_id, 2)
+        self.assertEqual(result.requests_until_first_relevant, 2)
+
+    def test_best_first_full_budget_ends_at_cap(self) -> None:
+        result = run_best_first_search(
+            querier_peer_id=1,
+            target_doc_id="target",
+            max_cycles=3,
+            query_peer=self.responses.__getitem__,
+            stop_on_found=False,
+        )
+
+        self.assertEqual(result.queried_peer_ids, [1, 2, 3])
+        self.assertEqual(result.termination_reason, "cap")
+        self.assertEqual(result.result_symbol, "+")
+
+    def test_best_first_full_budget_miss(self) -> None:
+        result = run_best_first_search(
+            querier_peer_id=1,
+            target_doc_id="other",
+            max_cycles=10,
+            query_peer=self.responses.__getitem__,
+            stop_on_found=False,
+        )
+
+        self.assertEqual(result.result_symbol, "-")
+        self.assertIsNone(result.successful_peer_id)
+        self.assertIsNone(result.requests_until_first_relevant)
+        self.assertEqual(result.best_known_peer_id, 2)
+
+    def test_fanout_full_budget_keeps_going_after_found_round(self) -> None:
+        result = run_fanout_search(
+            querier_peer_id=1,
+            target_doc_id="target",
+            max_cycles=10,
+            fanout=1,
+            query_peer=self.responses.__getitem__,
+            stop_on_found=False,
+        )
+
+        self.assertEqual(result.queried_peer_ids, [1, 2, 3, 4])
+        self.assertEqual(result.termination_reason, "exhausted")
+        self.assertEqual(result.successful_peer_id, 2)
+        self.assertEqual(result.requests_until_first_relevant, 2)
 
 
 class FanoutSearchTests(unittest.TestCase):

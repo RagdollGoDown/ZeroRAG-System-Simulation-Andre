@@ -158,6 +158,7 @@ def _compute_event_delta(network: ZeroRAGNetwork, event: QueryEvent) -> EventDel
             max_cycles=network.config.max_cycles,
             fanout=network.config.fanout,
             query_peer=query_peer,
+            stop_on_found=network.config.search_budget == "until_found",
         )
     else:
         search_result = run_best_first_search(
@@ -165,6 +166,7 @@ def _compute_event_delta(network: ZeroRAGNetwork, event: QueryEvent) -> EventDel
             target_doc_id=event.clicked_doc_id,
             max_cycles=network.config.max_cycles,
             query_peer=query_peer,
+            stop_on_found=network.config.search_budget == "until_found",
         )
     search_seconds = time.perf_counter() - started_at
     if search_result.result_symbol != "+":
@@ -209,9 +211,8 @@ def _compute_event_delta(network: ZeroRAGNetwork, event: QueryEvent) -> EventDel
                 if is_multi_relevant and available_relevant_doc_ids
                 else 0.0
             ),
-            requests_until_first_relevant=(
-                search_result.requests_until_first_relevant if is_multi_relevant else None
-            ),
+            # Single target: peers queried until the target was found.
+            requests_until_first_relevant=search_result.requests_until_first_relevant,
         ),
         skip_reason=None,
         routed_query_deltas=routed_query_deltas,
