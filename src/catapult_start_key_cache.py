@@ -1,11 +1,14 @@
 """Start-key cache backed by Catapult's LSH bucket system.
 
 Implements :class:`src.peer.StartKeyCache` for the peer that originates
-queries. When peer B's local search answers a query, the doc ids it returned
-are stored in that query's LSH bucket as ``(B, doc_index)`` pairs, where
-``doc_index`` is the doc's row in the shared doc embedding table. A later query
-that hashes to the same bucket sends B the docs paired with B as starting
-points for B's search.
+queries. When a search is over, the query's final results (the closest
+``record_k`` docs over every peer's local search) are stored in that query's
+LSH bucket as ``(B, doc_index)`` pairs, B being the peer that returned the doc
+and ``doc_index`` the doc's row in the shared doc embedding table. A later
+query that hashes to the same bucket sends B the docs paired with B as
+starting points for B's search. Only the final results are recorded, so one
+query adds at most ``record_k`` pairs to its bucket instead of one response's
+worth per peer queried, which would evict the bucket's older queries.
 
 Buckets are keyed by the query, so no doc embeddings are stored. Each bucket
 evicts its least recently recorded pair once ``bucket_capacity`` is full, and
@@ -25,7 +28,7 @@ cache do not need them.
 
 from __future__ import annotations
 
-from typing import Callable
+from typing import Callable, Sequence
 
 import numpy as np
 
@@ -54,7 +57,7 @@ class CatapultStartKeyCache:
         bucket_capacity: int = 100,
         seed: int = 42,
     ) -> None:
-        """``max_keys=None`` sends up to ``record_k`` keys, one response's worth."""
+        """``max_keys=None`` sends up to ``record_k`` keys, one query's results."""
         if record_k < 1:
             raise ValueError("record_k must be >= 1")
         if max_keys is not None and max_keys < 1:
@@ -103,11 +106,13 @@ class CatapultStartKeyCache:
         return keys or None
 
     def record(
-        self, query_embedding: np.ndarray, peer_id: int, doc_ids: tuple[str, ...]
+        self, query_embedding: np.ndarray, results: Sequence[tuple[int, str]]
     ) -> None:
-        if not doc_ids:
+        """Store the first ``record_k`` of ``results``, ``(peer_id, doc_id)`` closest first."""
+        kept = results[: self._record_k]
+        if not kept:
             return
         signature = self._select(query_embedding).signature
         # Insert the closest doc last so it is the last of them to be evicted.
-        for doc_id in reversed(doc_ids[: self._record_k]):
+        for peer_id, doc_id in reversed(kept):
             self._starter.new_catapult(signature, peer_id, self._doc_index_of(doc_id))

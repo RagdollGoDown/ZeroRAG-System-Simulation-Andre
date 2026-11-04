@@ -2,7 +2,7 @@ from __future__ import annotations
 
 from collections import OrderedDict, deque
 from dataclasses import dataclass, field
-from typing import Callable, Collection, Protocol
+from typing import Callable, Collection, Protocol, Sequence
 
 import numpy as np
 
@@ -228,6 +228,8 @@ class PeerResponse:
     found_relevant_doc_ids: tuple[str, ...] = ()
     # Top-k owned docs from a local search, closest first; empty when no search ran.
     searched_doc_ids: tuple[str, ...] = ()
+    # Similarity of each searched doc to the query, aligned with searched_doc_ids.
+    searched_doc_similarities: tuple[float, ...] = ()
 
 
 @dataclass(slots=True)
@@ -261,8 +263,10 @@ class StartKeyCache(Protocol):
     """A querying peer's memory of what other peers' local searches returned.
 
     Used with local search on hops: before querying ``peer_id`` the originating
-    peer asks for doc ids of ``peer_id`` to start that peer's search from, and
-    afterwards records what the search returned, including empty results.
+    peer asks for doc ids of ``peer_id`` to start that peer's search from. Once
+    the whole search is over it records the query's final results
+    (``SearchResult.ranked_results``: every peer's local search merged, closest
+    first, as ``(peer_id, doc_id)`` pairs).
     """
 
     def start_keys(
@@ -274,7 +278,7 @@ class StartKeyCache(Protocol):
     ) -> list[str] | None: ...
 
     def record(
-        self, query_embedding: np.ndarray, peer_id: int, doc_ids: tuple[str, ...]
+        self, query_embedding: np.ndarray, results: Sequence[tuple[int, str]]
     ) -> None: ...
 
 
@@ -514,6 +518,7 @@ class Peer:
         found = False
         found_relevant_doc_ids: tuple[str, ...] = ()
         searched_doc_ids: tuple[str, ...] = ()
+        searched_doc_similarities: tuple[float, ...] = ()
         if allow_local_hit:
             if local_search_k is None:
                 if comparison_counts is not None:
@@ -521,15 +526,14 @@ class Peer:
                 found = self.has_doc(target_doc_id)
                 hit_doc_ids: Collection[str] = self.owned_docs
             else:
-                searched_doc_ids = tuple(
-                    doc_id
-                    for doc_id, _ in self.owned_doc_catalog.top_k(
-                        query_embedding,
-                        k=local_search_k,
-                        start_keys=start_keys,
-                        comparison_counts=comparison_counts,
-                    )
+                searched = self.owned_doc_catalog.top_k(
+                    query_embedding,
+                    k=local_search_k,
+                    start_keys=start_keys,
+                    comparison_counts=comparison_counts,
                 )
+                searched_doc_ids = tuple(doc_id for doc_id, _ in searched)
+                searched_doc_similarities = tuple(similarity for _, similarity in searched)
                 found = target_doc_id in searched_doc_ids
                 hit_doc_ids = searched_doc_ids
             if relevant_doc_ids:
@@ -567,6 +571,7 @@ class Peer:
                 referrals=referrals,
                 found_relevant_doc_ids=found_relevant_doc_ids,
                 searched_doc_ids=searched_doc_ids,
+                searched_doc_similarities=searched_doc_similarities,
             ),
             routed_query=routed_query,
         )

@@ -681,7 +681,10 @@ def main() -> None:
         "--start-key-record-k",
         type=int,
         default=None,
-        help="Docs recorded per search response in the start-key cache (default: --local-search-k)",
+        help=(
+            "Final results of a query (closest docs over all peers searched) recorded "
+            "in the start-key cache (default: --local-search-k)"
+        ),
     )
     parser.add_argument(
         "--start-key-max-keys",

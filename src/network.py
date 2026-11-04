@@ -66,7 +66,7 @@ class SimulationConfig:
     start_key_cache: str = "none"
     start_key_num_hash: int = 8
     start_key_bucket_capacity: int = 100
-    # Docs recorded per search response; None records all local_search_k.
+    # Final results recorded per query (closest over all peers); None = local_search_k.
     start_key_record_k: int | None = None
     # Start keys sent per query; None sends up to the record count.
     start_key_max_keys: int | None = None
@@ -674,8 +674,6 @@ class ZeroRAGNetwork:
             local_search_k=self.config.local_search_k if searches else None,
             start_keys=start_keys,
         )
-        if cache is not None:
-            cache.record(query_embedding, peer_id, response.searched_doc_ids)
         return response
 
     def _run_random_user_probe(
@@ -874,6 +872,10 @@ class ZeroRAGNetwork:
                     query_peer=query_peer,
                     stop_on_found=self.config.search_budget == "until_found",
                 )
+            start_key_cache = self.peers[event.user_id].start_key_cache
+            if self.config.local_hit_mode == "search" and start_key_cache is not None:
+                # Only the query's final results, not every peer's response.
+                start_key_cache.record(query_embedding, search_result.ranked_results)
         if self.config.profile_search:
             elapsed = time.perf_counter() - search_started_at
             self.search_profile["executed_queries"] += 1

@@ -11,6 +11,8 @@ REPO_ROOT = Path(__file__).resolve().parents[1]
 if str(REPO_ROOT) not in sys.path:
     sys.path.insert(0, str(REPO_ROOT))
 
+from src.dataset import QueryEvent
+from src.metrics import MetricsTracker
 from src.network import EmbeddingLookup, SimulationConfig, ZeroRAGNetwork
 from src.peer import DocumentCatalog, Peer, VectorComparisonCounts
 
@@ -233,7 +235,7 @@ class _RecordingStartKeyCache:
     def __init__(self, start_keys: list[str] | None) -> None:
         self._start_keys = start_keys
         self.lookups: list[tuple[np.ndarray, int]] = []
-        self.records: list[tuple[np.ndarray, int, tuple[str, ...]]] = []
+        self.records: list[tuple[np.ndarray, list[tuple[int, str]]]] = []
 
     def start_keys(
         self, query_embedding: np.ndarray, peer_id: int, *, comparison_counts=None
@@ -241,8 +243,8 @@ class _RecordingStartKeyCache:
         self.lookups.append((query_embedding, peer_id))
         return self._start_keys
 
-    def record(self, query_embedding: np.ndarray, peer_id: int, doc_ids: tuple[str, ...]) -> None:
-        self.records.append((query_embedding, peer_id, doc_ids))
+    def record(self, query_embedding: np.ndarray, results: list[tuple[int, str]]) -> None:
+        self.records.append((query_embedding, list(results)))
 
 
 class NetworkLocalSearchTests(unittest.TestCase):
@@ -293,6 +295,32 @@ class NetworkLocalSearchTests(unittest.TestCase):
         )
         return response, counts
 
+    def run_query(self, network: ZeroRAGNetwork, event_index: int = 0) -> None:
+        """Run one full search from ORIGIN, which reaches HOLDER through its link.
+
+        Each event targets a different doc: a found target is stored at ORIGIN,
+        so the same target again would be skipped as ``local_held``.
+        """
+        network.add_connection(self.ORIGIN, self.HOLDER)
+        temp_dir = tempfile.TemporaryDirectory()
+        self.addCleanup(temp_dir.cleanup)
+        metrics = MetricsTracker(output_dir=temp_dir.name, window_size=10)
+        network.process_event(
+            QueryEvent(
+                event_index=event_index,
+                qid=0,
+                user_id=self.ORIGIN,
+                timestamp=None,
+                day=None,
+                query_text="q_0",
+                clicked_doc_id=self.ranking[event_index],
+                candidate_doc_ids=(),
+                searchable=True,
+            ),
+            metrics,
+        )
+        metrics.finalize()
+
     def give_origin_cache(self, network: ZeroRAGNetwork, start_keys: list[str] | None):
         cache = _RecordingStartKeyCache(start_keys)
         network.peers[self.ORIGIN].start_key_cache = cache
@@ -333,7 +361,7 @@ class NetworkLocalSearchTests(unittest.TestCase):
         missed, _ = self.query_peer(network, self.HOLDER, self.ranking[-1])
         self.assertFalse(missed.found)
 
-    def test_origin_cache_supplies_start_keys_and_records_results(self) -> None:
+    def test_origin_cache_supplies_start_keys_and_hop_returns_similarities(self) -> None:
         network = self.make_network(local_hit_mode="search", local_search_k=3)
         cache = self.give_origin_cache(network, ["doc_5"])
 
@@ -342,8 +370,27 @@ class NetworkLocalSearchTests(unittest.TestCase):
         [(query, peer_id)] = cache.lookups
         self.assertEqual(peer_id, self.HOLDER)
         np.testing.assert_array_equal(query, self.query)
-        [(query, peer_id, doc_ids)] = cache.records
-        self.assertEqual((peer_id, doc_ids), (self.HOLDER, response.searched_doc_ids))
+        self.assertEqual(list(response.searched_doc_ids), self.ranking[:3])
+        expected = [
+            float(np.dot(self.query, self.doc_vectors[int(doc_id.split("_")[1])]))
+            for doc_id in self.ranking[:3]
+        ]
+        np.testing.assert_allclose(
+            response.searched_doc_similarities, expected, rtol=1e-5
+        )
+        # A single hop records nothing; the search records once at the end.
+        self.assertEqual(cache.records, [])
+
+    def test_search_records_its_final_results_once(self) -> None:
+        network = self.make_network(
+            local_hit_mode="search", local_search_k=3, similarity_threshold=-1.0
+        )
+        cache = self.give_origin_cache(network, None)
+
+        self.run_query(network)
+        [(query, results)] = cache.records
+        np.testing.assert_array_equal(query, self.query)
+        self.assertEqual(results, [(self.HOLDER, doc_id) for doc_id in self.ranking[:3]])
 
     def test_queried_peer_cache_is_not_used(self) -> None:
         network = self.make_network(local_hit_mode="search")
@@ -384,13 +431,14 @@ class NetworkLocalSearchTests(unittest.TestCase):
             local_search_k=3,
             start_key_cache="catapult_buckets",
             start_key_record_k=2,
+            similarity_threshold=-1.0,
         )
         self.assertTrue(
             all(isinstance(peer.start_key_cache, CatapultStartKeyCache) for peer in network.peers.values())
         )
 
-        self.query_peer(network, self.HOLDER, self.ranking[0])
-        self.query_peer(network, self.HOLDER, self.ranking[0])
+        self.run_query(network, event_index=0)
+        self.run_query(network, event_index=1)
         first, second = network.peers[self.HOLDER].owned_doc_catalog.start_keys_seen
         self.assertIsNone(first)
         self.assertEqual(sorted(second), sorted(self.ranking[:2]))

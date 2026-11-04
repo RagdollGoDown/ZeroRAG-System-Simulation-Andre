@@ -13,6 +13,7 @@ from src.routing import (
     run_best_first_multi_relevant_search,
     run_best_first_search,
     run_fanout_multi_relevant_search,
+    rank_search_hits,
     run_fanout_search,
     requests_until_retrieved,
 )
@@ -24,13 +25,17 @@ def _response(
     found: bool = False,
     referrals: list[Referral] | None = None,
     found_relevant_doc_ids: tuple[str, ...] = (),
+    searched_docs: tuple[tuple[str, float], ...] = (),
 ) -> PeerResponse:
+    """``searched_docs`` gives ``(doc_id, similarity)`` pairs, closest first."""
     return PeerResponse(
         queried_peer_id=peer_id,
         found=found,
         found_doc_id="target" if found else None,
         referrals=referrals or [],
         found_relevant_doc_ids=found_relevant_doc_ids,
+        searched_doc_ids=tuple(doc_id for doc_id, _ in searched_docs),
+        searched_doc_similarities=tuple(similarity for _, similarity in searched_docs),
     )
 
 
@@ -181,6 +186,46 @@ class FanoutSearchTests(unittest.TestCase):
         )
 
         self.assertEqual(result.requests_by_retrieved_count, (2, 3, 3))
+
+    def test_every_search_returns_the_merged_local_results_closest_first(self) -> None:
+        responses = {
+            1: _response(1, referrals=[_ref(2, 0.9), _ref(3, 0.8)]),
+            2: _response(2, searched_docs=(("d_a", 0.7), ("d_b", 0.4))),
+            3: _response(3, searched_docs=(("d_c", 0.95), ("d_a", 0.7), ("d_d", 0.4))),
+        }
+        # d_a ties: the copy of the first peer queried stays. d_b and d_d tie as well.
+        expected = ((3, "d_c"), (2, "d_a"), (2, "d_b"), (3, "d_d"))
+        searches = {
+            "best_first": lambda: run_best_first_search(
+                querier_peer_id=1,
+                target_doc_id="none",
+                max_cycles=10,
+                query_peer=responses.__getitem__,
+            ),
+            "fanout": lambda: run_fanout_search(
+                querier_peer_id=1,
+                target_doc_id="none",
+                max_cycles=10,
+                fanout=2,
+                query_peer=responses.__getitem__,
+            ),
+            "best_first_multi": lambda: run_best_first_multi_relevant_search(
+                querier_peer_id=1, max_cycles=10, query_peer=responses.__getitem__
+            ),
+            "fanout_multi": lambda: run_fanout_multi_relevant_search(
+                querier_peer_id=1,
+                max_cycles=10,
+                fanout=2,
+                query_peer=responses.__getitem__,
+            ),
+        }
+        for name, search in searches.items():
+            with self.subTest(name):
+                self.assertEqual(search().ranked_results, expected)
+
+    def test_rank_search_hits_keeps_the_closest_copy_of_a_doc(self) -> None:
+        hits = [(0.2, 2, "doc_a"), (0.9, 3, "doc_b"), (0.5, 4, "doc_a")]
+        self.assertEqual(rank_search_hits(hits), ((3, "doc_b"), (4, "doc_a")))
 
     def test_multi_relevant_best_first_tracks_largest_contributor(self) -> None:
         responses = {
