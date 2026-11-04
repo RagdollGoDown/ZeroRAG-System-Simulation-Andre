@@ -235,7 +235,9 @@ class _RecordingStartKeyCache:
         self.lookups: list[tuple[np.ndarray, int]] = []
         self.records: list[tuple[np.ndarray, int, tuple[str, ...]]] = []
 
-    def start_keys(self, query_embedding: np.ndarray, peer_id: int) -> list[str] | None:
+    def start_keys(
+        self, query_embedding: np.ndarray, peer_id: int, *, comparison_counts=None
+    ) -> list[str] | None:
         self.lookups.append((query_embedding, peer_id))
         return self._start_keys
 

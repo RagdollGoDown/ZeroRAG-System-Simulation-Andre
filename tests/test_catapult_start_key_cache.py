@@ -10,6 +10,8 @@ REPO_ROOT = Path(__file__).resolve().parents[1]
 if str(REPO_ROOT) not in sys.path:
     sys.path.insert(0, str(REPO_ROOT))
 
+from src.peer import VectorComparisonCounts
+
 try:
     import catapultpy  # noqa: F401
 except ImportError:
@@ -45,6 +47,16 @@ class CatapultStartKeyCacheTests(unittest.TestCase):
             num_hash=8,
             bucket_capacity=bucket_capacity,
         )
+
+    def test_query_hash_is_charged_once_per_query(self) -> None:
+        cache = self.make_cache()
+        counts = VectorComparisonCounts()
+        for peer_id in (2, 3, 4):
+            cache.start_keys(self.query, peer_id, comparison_counts=counts)
+            cache.record(self.query, peer_id, ("doc_0",))
+
+        self.assertEqual(counts.start_key_cache_hash_dot_products, 8)
+        self.assertEqual(counts.total_vector_comparisons, 0)
 
     def test_empty_cache_has_no_start_keys(self) -> None:
         self.assertIsNone(self.make_cache().start_keys(self.query, 2))

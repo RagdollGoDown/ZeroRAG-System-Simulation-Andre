@@ -13,7 +13,10 @@ recording a pair again refreshes it. Doc ids map to rows through the shared
 lookup, so there is no per-peer id table to grow. The cache performs no vector
 comparisons of its own; every start key it returns costs the queried peer one
 distance computation, which that peer's search counts, so at most ``max_keys``
-of the most recently recorded keys are sent.
+of the most recently recorded keys are sent. Hashing the query costs
+``num_hash`` dot products, charged once per query to
+``start_key_cache_hash_dot_products``: lookups and records of one query all
+use the same signature.
 
 Requires the ``catapultpy`` bindings (``maturin develop`` in
 ``catapult/bindings``); the import is deferred so runs without a start-key
@@ -26,9 +29,18 @@ from typing import Callable
 
 import numpy as np
 
+from src.peer import VectorComparisonCounts
+
 
 class CatapultStartKeyCache:
-    __slots__ = ("_starter", "_doc_index_of", "_doc_id_at", "_record_k", "_max_keys")
+    __slots__ = (
+        "_starter",
+        "_doc_index_of",
+        "_doc_id_at",
+        "_record_k",
+        "_max_keys",
+        "_num_hash",
+    )
 
     def __init__(
         self,
@@ -54,6 +66,7 @@ class CatapultStartKeyCache:
         self._doc_id_at = doc_id_at
         self._record_k = record_k
         self._max_keys = record_k if max_keys is None else max_keys
+        self._num_hash = num_hash
 
     @property
     def entries(self) -> list[tuple[int, str]]:
@@ -68,7 +81,17 @@ class CatapultStartKeyCache:
             np.asarray(query_embedding, dtype=np.float32).tolist()
         )
 
-    def start_keys(self, query_embedding: np.ndarray, peer_id: int) -> list[str] | None:
+    def start_keys(
+        self,
+        query_embedding: np.ndarray,
+        peer_id: int,
+        *,
+        comparison_counts: VectorComparisonCounts | None = None,
+    ) -> list[str] | None:
+        if comparison_counts is not None:
+            comparison_counts.charge_query_hash(
+                "start_key_cache_hash_dot_products", self._num_hash
+            )
         # Newest first, so the cap keeps the latest response's closest docs.
         keys: list[str] = []
         for key, doc_index in reversed(self._select(query_embedding).catapults):

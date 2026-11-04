@@ -153,9 +153,22 @@ class DocumentCatalog:
 
 @dataclass(slots=True)
 class VectorComparisonCounts:
+    """Vector work done for one query.
+
+    The ``*_hash_dot_products`` counters hold LSH hashing cost, kept apart from
+    the comparisons: one hash is ``num_hash`` hyperplane dot products of the
+    embedding dimension. Peers share their hyperplanes (one seed), so the query
+    is hashed once and its signature travels with it: the routed-query memory
+    and the start-key cache are each charged one hash per query, however many
+    peers look the query up. A graph with catapults hashes on every search.
+    """
+
     local_doc_vector_comparisons: int = 0
     neighbor_doc_vector_comparisons: int = 0
     routed_query_memory_comparisons: int = 0
+    routed_query_memory_hash_dot_products: int = 0
+    start_key_cache_hash_dot_products: int = 0
+    document_index_hash_dot_products: int = 0
 
     @property
     def doc_vector_comparisons(self) -> int:
@@ -164,6 +177,19 @@ class VectorComparisonCounts:
     @property
     def total_vector_comparisons(self) -> int:
         return self.doc_vector_comparisons + self.routed_query_memory_comparisons
+
+    @property
+    def total_hash_dot_products(self) -> int:
+        return (
+            self.routed_query_memory_hash_dot_products
+            + self.start_key_cache_hash_dot_products
+            + self.document_index_hash_dot_products
+        )
+
+    def charge_query_hash(self, field_name: str, num_hash: int) -> None:
+        """Charge one hash of this query to ``field_name``, only the first time."""
+        if getattr(self, field_name) == 0:
+            setattr(self, field_name, num_hash)
 
 
 @dataclass(slots=True)
@@ -215,7 +241,8 @@ class RoutedQueryMemory(Protocol):
 
     Implementations decide how candidates are found (exact scan, LSH buckets,
     ...) and must count every vector comparison they perform in
-    ``comparison_counts.routed_query_memory_comparisons``.
+    ``comparison_counts.routed_query_memory_comparisons``, and any LSH hashing
+    in ``routed_query_memory_hash_dot_products`` (once per query).
     """
 
     def referrals(
@@ -238,7 +265,13 @@ class StartKeyCache(Protocol):
     afterwards records what the search returned, including empty results.
     """
 
-    def start_keys(self, query_embedding: np.ndarray, peer_id: int) -> list[str] | None: ...
+    def start_keys(
+        self,
+        query_embedding: np.ndarray,
+        peer_id: int,
+        *,
+        comparison_counts: VectorComparisonCounts | None = None,
+    ) -> list[str] | None: ...
 
     def record(
         self, query_embedding: np.ndarray, peer_id: int, doc_ids: tuple[str, ...]

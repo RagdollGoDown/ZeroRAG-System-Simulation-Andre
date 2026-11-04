@@ -10,7 +10,13 @@ original_peer_id)`` pairs; each bucket evicts its least recently used pair
 once ``bucket_capacity`` is full, so a peer remembers at most
 ``2**num_hash * bucket_capacity`` routed queries and ``max_routed_queries``
 does not apply. Query embeddings are read from the shared dataset table, both
-to hash a recorded query and to score candidates. Routing only uses a
+to hash a recorded query and to score candidates.
+
+Each candidate scored counts one routed-query-memory comparison. The hash is
+counted apart, in ``routed_query_memory_hash_dot_products``, once per query:
+every peer uses the same hyperplanes, so the querier's signature can travel
+with the query. ``record`` re-hashes the query today but charges nothing,
+since it hashes a query that was already charged. Routing only uses a
 referral's peer and similarity, so ``closest_doc_id`` is left empty.
 
 Requires the ``catapultpy`` bindings (``maturin develop`` in
@@ -28,7 +34,7 @@ from src.peer import Referral, RoutedQuery, VectorComparisonCounts
 
 
 class CatapultBucketRoutedQueryMemory:
-    __slots__ = ("_starter", "_resolve_query_embedding")
+    __slots__ = ("_starter", "_resolve_query_embedding", "_num_hash")
 
     def __init__(
         self,
@@ -43,6 +49,7 @@ class CatapultBucketRoutedQueryMemory:
 
         self._starter = PairEngineStarter(num_hash, bucket_capacity, dim, seed=seed)
         self._resolve_query_embedding = resolve_query_embedding
+        self._num_hash = num_hash
 
     @property
     def entries(self) -> list[RoutedQuery]:
@@ -71,6 +78,10 @@ class CatapultBucketRoutedQueryMemory:
         comparison_counts: VectorComparisonCounts | None = None,
     ) -> list[Referral]:
         referrals: list[Referral] = []
+        if comparison_counts is not None:
+            comparison_counts.charge_query_hash(
+                "routed_query_memory_hash_dot_products", self._num_hash
+            )
         for query_index, original_peer_id in self._select(query_embedding).catapults:
             if comparison_counts is not None:
                 comparison_counts.routed_query_memory_comparisons += 1

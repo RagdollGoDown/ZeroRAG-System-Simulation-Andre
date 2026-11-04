@@ -653,7 +653,11 @@ class ZeroRAGNetwork:
         searches = allow_local_hit and self.config.local_hit_mode == "search"
         # The originating peer seeds the search from what this peer returned before.
         cache = self.peers[original_peer_id].start_key_cache if searches else None
-        start_keys = cache.start_keys(query_embedding, peer_id) if cache is not None else None
+        start_keys = (
+            cache.start_keys(query_embedding, peer_id, comparison_counts=comparison_counts)
+            if cache is not None
+            else None
+        )
         response = self.peers[peer_id].respond_to_query(
             query_embedding=query_embedding,
             query_index=query_index,
@@ -896,6 +900,16 @@ class ZeroRAGNetwork:
                     comparison_counts.routed_query_memory_comparisons
                 ),
                 total_vector_comparisons=comparison_counts.total_vector_comparisons,
+                routed_query_memory_hash_dot_products=(
+                    comparison_counts.routed_query_memory_hash_dot_products
+                ),
+                start_key_cache_hash_dot_products=(
+                    comparison_counts.start_key_cache_hash_dot_products
+                ),
+                document_index_hash_dot_products=(
+                    comparison_counts.document_index_hash_dot_products
+                ),
+                total_hash_dot_products=comparison_counts.total_hash_dot_products,
                 relevant_doc_count=len(relevant_doc_ids) if is_multi_relevant else 0,
                 available_relevant_doc_count=(
                     len(available_relevant_doc_ids) if is_multi_relevant else 0

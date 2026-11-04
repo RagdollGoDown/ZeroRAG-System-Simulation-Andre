@@ -739,6 +739,34 @@ class ReplicaOptimizationTests(unittest.TestCase):
         self.assertEqual(payload["windows"][0]["avg_requests_until_half_relevant"], 4)
         self.assertEqual(payload["windows"][0]["all_relevant_found_count"], 1)
 
+    def test_metrics_tracker_averages_hash_dot_products_apart_from_comparisons(self) -> None:
+        metrics = MetricsTracker(output_dir=self.temp_path / "hash_metrics", window_size=10)
+        for index, (routed, start_key, graph) in enumerate(((8, 0, 16), (8, 8, 0))):
+            metrics.log_query(
+                QueryLog(
+                    event_index=index,
+                    query_id=index,
+                    querier_peer_id=1,
+                    clicked_doc_id="",
+                    cycles_used=2,
+                    result="+",
+                    termination_reason="cap",
+                    total_vector_comparisons=5,
+                    routed_query_memory_hash_dot_products=routed,
+                    start_key_cache_hash_dot_products=start_key,
+                    document_index_hash_dot_products=graph,
+                    total_hash_dot_products=routed + start_key + graph,
+                )
+            )
+
+        payload = metrics.finalize()
+        self.assertEqual(payload["overall_avg_routed_query_memory_hash_dot_products"], 8)
+        self.assertEqual(payload["overall_avg_start_key_cache_hash_dot_products"], 4)
+        self.assertEqual(payload["overall_avg_document_index_hash_dot_products"], 8)
+        self.assertEqual(payload["overall_avg_total_hash_dot_products"], 20)
+        self.assertEqual(payload["overall_avg_total_vector_comparisons"], 5)
+        self.assertEqual(payload["windows"][0]["avg_total_hash_dot_products"], 20)
+
     def test_metrics_tracker_window_mode_omits_per_query_log(self) -> None:
         output_dir = self.temp_path / "window_metrics"
         metrics = MetricsTracker(

@@ -22,6 +22,11 @@ search near it. That changes the index during searches, which is lost in
 suggests as extra starting points, used like catapults. Ids the peer does not
 hold are skipped, and the exact scan ignores them.
 
+With catapults, each graph search also hashes the query once into its LSH
+bucket (``num_hash`` dot products), counted in
+``document_index_hash_dot_products``. Without catapults Catapult still
+computes that hash but never uses it, so nothing is counted.
+
 Only comparisons made by lookups are counted. Comparisons spent building and
 updating the graph are in ``graph.update_stats`` and not yet reported.
 
@@ -48,6 +53,7 @@ class CatapultGraphDocumentIndex:
         "catapults_enabled",
         "graph_min_size",
         "consolidate_fraction",
+        "num_hash",
         "search_beam_width",
         "seed",
     )
@@ -59,6 +65,7 @@ class CatapultGraphDocumentIndex:
         graph_min_size: int = 64,
         consolidate_fraction: float = 0.2,
         search_beam_width: int = 32,
+        num_hash: int = 8,
         seed: int = 42,
     ) -> None:
         self._catalog = DocumentCatalog()
@@ -68,6 +75,7 @@ class CatapultGraphDocumentIndex:
         self.graph_min_size = graph_min_size
         self.consolidate_fraction = consolidate_fraction
         self.search_beam_width = search_beam_width
+        self.num_hash = num_hash
         self.seed = seed
 
     @property
@@ -127,6 +135,7 @@ class CatapultGraphDocumentIndex:
         )
         if comparison_counts is not None:
             comparison_counts.neighbor_doc_vector_comparisons += result.dists_computed
+            self._count_search_hash(comparison_counts)
         if not result.keys:
             return None
         return Referral(
@@ -157,10 +166,15 @@ class CatapultGraphDocumentIndex:
         )
         if comparison_counts is not None:
             comparison_counts.local_doc_vector_comparisons += result.dists_computed
+            self._count_search_hash(comparison_counts)
         return [
             (doc_id, 1.0 - float(distance) / 2.0)
             for doc_id, distance in zip(result.keys, result.distances)
         ]
+
+    def _count_search_hash(self, comparison_counts: VectorComparisonCounts) -> None:
+        if self.catapults_enabled:
+            comparison_counts.document_index_hash_dot_products += self.num_hash
 
     def _build_graph(self) -> None:
         from catapultpy import VamanaIndex
@@ -170,6 +184,7 @@ class CatapultGraphDocumentIndex:
         graph = VamanaIndex(
             int(catalog.vectors.shape[1]),
             catapults_enabled=self.catapults_enabled,
+            num_hash=self.num_hash,
             seed=self.seed,
         )
         graph.build(

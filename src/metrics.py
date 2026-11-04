@@ -20,6 +20,11 @@ class QueryLog:
     neighbor_doc_vector_comparisons: int = 0
     routed_query_memory_comparisons: int = 0
     total_vector_comparisons: int = 0
+    # LSH hashing cost in dot products, not part of total_vector_comparisons.
+    routed_query_memory_hash_dot_products: int = 0
+    start_key_cache_hash_dot_products: int = 0
+    document_index_hash_dot_products: int = 0
+    total_hash_dot_products: int = 0
     relevant_doc_count: int = 0
     available_relevant_doc_count: int = 0
     retrieved_relevant_doc_count: int = 0
@@ -33,6 +38,13 @@ class QueryLog:
 
 class MetricsTracker:
     QUERY_LOG_MODES = {"full", "window", "none"}
+    # Averaged per executed query as avg_<field> (window) / overall_avg_<field>.
+    HASH_FIELDS = (
+        "routed_query_memory_hash_dot_products",
+        "start_key_cache_hash_dot_products",
+        "document_index_hash_dot_products",
+        "total_hash_dot_products",
+    )
 
     def __init__(
         self,
@@ -63,6 +75,7 @@ class MetricsTracker:
         self.total_neighbor_doc_vector_comparisons = 0
         self.total_routed_query_memory_comparisons = 0
         self.total_vector_comparisons = 0
+        self.total_hash_dot_products = dict.fromkeys(self.HASH_FIELDS, 0)
         self.total_available_relevant_docs = 0
         self.total_retrieved_relevant_docs = 0
         self.total_requests_until_first_relevant = 0
@@ -82,6 +95,7 @@ class MetricsTracker:
         self.window_neighbor_doc_vector_comparisons = 0
         self.window_routed_query_memory_comparisons = 0
         self.window_total_vector_comparisons = 0
+        self.window_hash_dot_products = dict.fromkeys(self.HASH_FIELDS, 0)
         self.window_available_relevant_docs = 0
         self.window_retrieved_relevant_docs = 0
         self.window_requests_until_first_relevant = 0
@@ -119,6 +133,10 @@ class MetricsTracker:
             query_log.routed_query_memory_comparisons
         )
         self.total_vector_comparisons += query_log.total_vector_comparisons
+        for name in self.HASH_FIELDS:
+            value = getattr(query_log, name)
+            self.total_hash_dot_products[name] += value
+            self.window_hash_dot_products[name] += value
         self.total_available_relevant_docs += query_log.available_relevant_doc_count
         self.total_retrieved_relevant_docs += query_log.retrieved_relevant_doc_count
         if query_log.requests_until_first_relevant is not None:
@@ -241,6 +259,14 @@ class MetricsTracker:
             "avg_neighbor_doc_vector_comparisons": avg_neighbor_doc_vector_comparisons,
             "avg_routed_query_memory_comparisons": avg_routed_query_memory_comparisons,
             "avg_total_vector_comparisons": avg_total_vector_comparisons,
+            **{
+                f"avg_{name}": (
+                    self.window_hash_dot_products[name] / self.window_executed
+                    if self.window_executed
+                    else 0.0
+                )
+                for name in self.HASH_FIELDS
+            },
             "retrieval_recall": retrieval_recall,
             "available_relevant_doc_count": self.window_available_relevant_docs,
             "retrieved_relevant_doc_count": self.window_retrieved_relevant_docs,
@@ -276,6 +302,7 @@ class MetricsTracker:
         self.window_neighbor_doc_vector_comparisons = 0
         self.window_routed_query_memory_comparisons = 0
         self.window_total_vector_comparisons = 0
+        self.window_hash_dot_products = dict.fromkeys(self.HASH_FIELDS, 0)
         self.window_available_relevant_docs = 0
         self.window_retrieved_relevant_docs = 0
         self.window_requests_until_first_relevant = 0
@@ -370,6 +397,14 @@ class MetricsTracker:
                 overall_avg_routed_query_memory_comparisons
             ),
             "overall_avg_total_vector_comparisons": overall_avg_total_vector_comparisons,
+            **{
+                f"overall_avg_{name}": (
+                    self.total_hash_dot_products[name] / self.executed_queries
+                    if self.executed_queries
+                    else 0.0
+                )
+                for name in self.HASH_FIELDS
+            },
             "overall_retrieval_recall": overall_retrieval_recall,
             "total_available_relevant_doc_count": self.total_available_relevant_docs,
             "total_retrieved_relevant_doc_count": self.total_retrieved_relevant_docs,

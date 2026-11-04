@@ -200,6 +200,16 @@ def _compute_event_delta(network: ZeroRAGNetwork, event: QueryEvent) -> EventDel
                 comparison_counts.routed_query_memory_comparisons
             ),
             total_vector_comparisons=comparison_counts.total_vector_comparisons,
+            routed_query_memory_hash_dot_products=(
+                comparison_counts.routed_query_memory_hash_dot_products
+            ),
+            start_key_cache_hash_dot_products=(
+                comparison_counts.start_key_cache_hash_dot_products
+            ),
+            document_index_hash_dot_products=(
+                comparison_counts.document_index_hash_dot_products
+            ),
+            total_hash_dot_products=comparison_counts.total_hash_dot_products,
             relevant_doc_count=len(relevant_doc_ids) if is_multi_relevant else 0,
             available_relevant_doc_count=(
                 len(available_relevant_doc_ids) if is_multi_relevant else 0

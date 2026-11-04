@@ -153,6 +153,31 @@ class CatapultGraphDocumentIndexTests(unittest.TestCase):
         self.lookup(index, vectors[3])
         self.assertEqual(index.graph.search_stats.searches_with_catapults, 1)
 
+    def test_catapult_graph_charges_one_hash_per_search(self) -> None:
+        rng = np.random.default_rng(8)
+        vectors = _unit_rows(rng, 200)
+        queries = _unit_rows(rng, 3)
+        for catapults_enabled, expected in ((True, 2 * 4), (False, 0)):
+            index = self.make_index(catapults_enabled=catapults_enabled, num_hash=4)
+            self.fill(index, vectors)
+            counts = VectorComparisonCounts()
+            index.best_referral(
+                peer_id=7,
+                query_embedding=queries[0],
+                source="neighbor_doc",
+                comparison_counts=counts,
+            )
+            index.top_k(queries[1], k=5, comparison_counts=counts)
+            self.assertEqual(counts.document_index_hash_dot_products, expected)
+
+    def test_exact_scan_charges_no_hash(self) -> None:
+        rng = np.random.default_rng(9)
+        index = self.make_index(catapults_enabled=True)
+        self.fill(index, _unit_rows(rng, GRAPH_MIN_SIZE - 1))
+        counts = VectorComparisonCounts()
+        index.top_k(_unit_rows(rng, 1)[0], k=5, comparison_counts=counts)
+        self.assertEqual(counts.document_index_hash_dot_products, 0)
+
     def test_exact_scan_ignores_start_keys(self) -> None:
         rng = np.random.default_rng(7)
         vectors = _unit_rows(rng, GRAPH_MIN_SIZE - 1)
