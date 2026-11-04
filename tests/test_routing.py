@@ -14,6 +14,7 @@ from src.routing import (
     run_best_first_search,
     run_fanout_multi_relevant_search,
     run_fanout_search,
+    requests_until_retrieved,
 )
 
 
@@ -143,6 +144,43 @@ class FanoutSearchTests(unittest.TestCase):
         self.assertEqual(result.best_contributing_peer_id, 2)
         self.assertEqual(result.requests_until_first_relevant, 2)
         self.assertEqual(result.termination_reason, "exhausted")
+
+    def test_multi_relevant_best_first_records_requests_per_retrieved_doc(self) -> None:
+        responses = {
+            1: _response(1, referrals=[_ref(2, 0.9)]),
+            2: _response(2, found_relevant_doc_ids=("d1", "d2"), referrals=[_ref(3, 0.8)]),
+            3: _response(3, found_relevant_doc_ids=("d2",), referrals=[_ref(4, 0.7)]),
+            4: _response(4, found_relevant_doc_ids=("d3",)),
+        }
+
+        result = run_best_first_multi_relevant_search(
+            querier_peer_id=1,
+            max_cycles=10,
+            query_peer=responses.__getitem__,
+        )
+
+        # d1 and d2 arrive together on request 2; the repeat of d2 adds nothing.
+        self.assertEqual(result.requests_by_retrieved_count, (2, 2, 4))
+        self.assertEqual(requests_until_retrieved(result, 1), 2)
+        self.assertEqual(requests_until_retrieved(result, 3), 4)
+        self.assertIsNone(requests_until_retrieved(result, 4))
+        self.assertIsNone(requests_until_retrieved(result, 0))
+
+    def test_multi_relevant_fanout_records_requests_per_retrieved_doc(self) -> None:
+        responses = {
+            1: _response(1, referrals=[_ref(2, 0.9), _ref(3, 0.8)]),
+            2: _response(2, found_relevant_doc_ids=("d2",)),
+            3: _response(3, found_relevant_doc_ids=("d3", "d4")),
+        }
+
+        result = run_fanout_multi_relevant_search(
+            querier_peer_id=1,
+            max_cycles=10,
+            fanout=2,
+            query_peer=responses.__getitem__,
+        )
+
+        self.assertEqual(result.requests_by_retrieved_count, (2, 3, 3))
 
     def test_multi_relevant_best_first_tracks_largest_contributor(self) -> None:
         responses = {

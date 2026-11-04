@@ -27,6 +27,8 @@ from src.routing import (
     run_best_first_search,
     run_fanout_multi_relevant_search,
     run_fanout_search,
+    record_retrieved_progress,
+    requests_until_retrieved,
 )
 
 
@@ -710,6 +712,7 @@ class ZeroRAGNetwork:
         retrieved: set[str] = set()
         contributing: set[int] = set()
         requests_until_first: int | None = None
+        requests_by_retrieved_count: list[int] = []
         successful_peer_id: int | None = None
         for peer_id in (int(value) for value in sampled.tolist()):
             queried_peer_ids.append(peer_id)
@@ -719,6 +722,9 @@ class ZeroRAGNetwork:
                     if requests_until_first is None:
                         requests_until_first = len(queried_peer_ids)
                     retrieved.update(found_docs)
+                    record_retrieved_progress(
+                        requests_by_retrieved_count, len(retrieved), len(queried_peer_ids)
+                    )
                     contributing.add(peer_id)
                 continue
             if successful_peer_id is None and self.peers[peer_id].has_doc(target_doc_id):
@@ -747,6 +753,7 @@ class ZeroRAGNetwork:
                 retrieved_relevant_doc_ids=tuple(sorted(retrieved)),
                 contributing_peer_ids=tuple(sorted(contributing)),
                 requests_until_first_relevant=requests_until_first,
+                requests_by_retrieved_count=tuple(requests_by_retrieved_count),
             )
         return SearchResult(
             cycles_used=len(queried_peer_ids),
@@ -903,6 +910,18 @@ class ZeroRAGNetwork:
                 ),
                 # Single target: peers queried until the target was found.
                 requests_until_first_relevant=search_result.requests_until_first_relevant,
+                requests_until_half_relevant=(
+                    requests_until_retrieved(
+                        search_result, max(1, len(available_relevant_doc_ids) // 2)
+                    )
+                    if is_multi_relevant
+                    else None
+                ),
+                requests_until_all_relevant=(
+                    requests_until_retrieved(search_result, len(available_relevant_doc_ids))
+                    if is_multi_relevant
+                    else None
+                ),
             )
         )
         connect_peer_id = None

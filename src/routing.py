@@ -18,6 +18,24 @@ class SearchResult:
     contributing_peer_ids: tuple[int, ...] = ()
     requests_until_first_relevant: int | None = None
     best_contributing_peer_id: int | None = None
+    # Multi-relevant: entry i is the number of peers queried when the
+    # (i + 1)-th relevant doc was retrieved.
+    requests_by_retrieved_count: tuple[int, ...] = ()
+
+
+def requests_until_retrieved(result: SearchResult, count: int) -> int | None:
+    """Peers queried when ``count`` relevant docs had been retrieved, or None."""
+    if count < 1 or len(result.requests_by_retrieved_count) < count:
+        return None
+    return result.requests_by_retrieved_count[count - 1]
+
+
+def record_retrieved_progress(
+    requests_by_retrieved_count: list[int], retrieved_count: int, requests: int
+) -> None:
+    """Fill entries up to ``retrieved_count``; docs found together share ``requests``."""
+    while len(requests_by_retrieved_count) < retrieved_count:
+        requests_by_retrieved_count.append(requests)
 
 
 def _best_contributor(
@@ -151,6 +169,7 @@ def run_best_first_multi_relevant_search(
     requests_until_first: int | None = None
     best_contributing_peer_id: int | None = None
     best_contributing_count = 0
+    requests_by_retrieved_count: list[int] = []
 
     current_peer_id = querier_peer_id
     while len(queried_peer_ids) < max_cycles:
@@ -165,6 +184,9 @@ def run_best_first_multi_relevant_search(
             if requests_until_first is None:
                 requests_until_first = len(queried_peer_ids)
             retrieved.update(response.found_relevant_doc_ids)
+            record_retrieved_progress(
+                requests_by_retrieved_count, len(retrieved), len(queried_peer_ids)
+            )
             contributing.add(current_peer_id)
             best_contributing_peer_id, best_contributing_count = _best_contributor(
                 best_contributing_peer_id,
@@ -187,6 +209,7 @@ def run_best_first_multi_relevant_search(
                 retrieved_relevant_doc_ids=tuple(sorted(retrieved)),
                 contributing_peer_ids=tuple(sorted(contributing)),
                 requests_until_first_relevant=requests_until_first,
+                requests_by_retrieved_count=tuple(requests_by_retrieved_count),
                 best_contributing_peer_id=best_contributing_peer_id,
             )
         current_peer_id = select_next(unqueried).peer_id
@@ -201,6 +224,7 @@ def run_best_first_multi_relevant_search(
         retrieved_relevant_doc_ids=tuple(sorted(retrieved)),
         contributing_peer_ids=tuple(sorted(contributing)),
         requests_until_first_relevant=requests_until_first,
+        requests_by_retrieved_count=tuple(requests_by_retrieved_count),
         best_contributing_peer_id=best_contributing_peer_id,
     )
 
@@ -292,6 +316,7 @@ def run_fanout_multi_relevant_search(
     requests_until_first: int | None = None
     best_contributing_peer_id: int | None = None
     best_contributing_count = 0
+    requests_by_retrieved_count: list[int] = []
 
     while rounds_used < max_cycles and current_round_peer_ids:
         rounds_used += 1
@@ -308,6 +333,9 @@ def run_fanout_multi_relevant_search(
                 if requests_until_first is None:
                     requests_until_first = len(queried_peer_ids)
                 retrieved.update(response.found_relevant_doc_ids)
+                record_retrieved_progress(
+                    requests_by_retrieved_count, len(retrieved), len(queried_peer_ids)
+                )
                 contributing.add(current_peer_id)
                 best_contributing_peer_id, best_contributing_count = _best_contributor(
                     best_contributing_peer_id,
@@ -330,6 +358,7 @@ def run_fanout_multi_relevant_search(
                 retrieved_relevant_doc_ids=tuple(sorted(retrieved)),
                 contributing_peer_ids=tuple(sorted(contributing)),
                 requests_until_first_relevant=requests_until_first,
+                requests_by_retrieved_count=tuple(requests_by_retrieved_count),
                 best_contributing_peer_id=best_contributing_peer_id,
             )
 
@@ -347,5 +376,6 @@ def run_fanout_multi_relevant_search(
         retrieved_relevant_doc_ids=tuple(sorted(retrieved)),
         contributing_peer_ids=tuple(sorted(contributing)),
         requests_until_first_relevant=requests_until_first,
+        requests_by_retrieved_count=tuple(requests_by_retrieved_count),
         best_contributing_peer_id=best_contributing_peer_id,
     )

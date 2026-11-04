@@ -25,6 +25,10 @@ class QueryLog:
     retrieved_relevant_doc_count: int = 0
     query_retrieval_recall: float = 0.0
     requests_until_first_relevant: int | None = None
+    # Multi-relevant: peers queried until floor(k/2) (at least 1) and all k
+    # available relevant docs were retrieved; None if never reached.
+    requests_until_half_relevant: int | None = None
+    requests_until_all_relevant: int | None = None
 
 
 class MetricsTracker:
@@ -63,6 +67,10 @@ class MetricsTracker:
         self.total_retrieved_relevant_docs = 0
         self.total_requests_until_first_relevant = 0
         self.first_relevant_found_count = 0
+        self.total_requests_until_half_relevant = 0
+        self.half_relevant_found_count = 0
+        self.total_requests_until_all_relevant = 0
+        self.all_relevant_found_count = 0
         self.skipped_by_reason: dict[str, int] = {}
 
         self.window_executed = 0
@@ -78,6 +86,10 @@ class MetricsTracker:
         self.window_retrieved_relevant_docs = 0
         self.window_requests_until_first_relevant = 0
         self.window_first_relevant_found_count = 0
+        self.window_requests_until_half_relevant = 0
+        self.window_half_relevant_found_count = 0
+        self.window_requests_until_all_relevant = 0
+        self.window_all_relevant_found_count = 0
         self.window_skipped_by_reason: dict[str, int] = {}
         self.windows: list[dict[str, float | int]] = []
         self.last_query_log: QueryLog | None = None
@@ -112,6 +124,12 @@ class MetricsTracker:
         if query_log.requests_until_first_relevant is not None:
             self.total_requests_until_first_relevant += query_log.requests_until_first_relevant
             self.first_relevant_found_count += 1
+        if query_log.requests_until_half_relevant is not None:
+            self.total_requests_until_half_relevant += query_log.requests_until_half_relevant
+            self.half_relevant_found_count += 1
+        if query_log.requests_until_all_relevant is not None:
+            self.total_requests_until_all_relevant += query_log.requests_until_all_relevant
+            self.all_relevant_found_count += 1
 
         self.window_executed += 1
         if self.window_start_event_index is None:
@@ -133,6 +151,12 @@ class MetricsTracker:
         if query_log.requests_until_first_relevant is not None:
             self.window_requests_until_first_relevant += query_log.requests_until_first_relevant
             self.window_first_relevant_found_count += 1
+        if query_log.requests_until_half_relevant is not None:
+            self.window_requests_until_half_relevant += query_log.requests_until_half_relevant
+            self.window_half_relevant_found_count += 1
+        if query_log.requests_until_all_relevant is not None:
+            self.window_requests_until_all_relevant += query_log.requests_until_all_relevant
+            self.window_all_relevant_found_count += 1
 
         if self._log_handle is not None:
             self._log_handle.write(json.dumps(asdict(query_log)) + "\n")
@@ -193,6 +217,16 @@ class MetricsTracker:
             if self.window_first_relevant_found_count
             else 0.0
         )
+        avg_requests_until_half_relevant = (
+            self.window_requests_until_half_relevant / self.window_half_relevant_found_count
+            if self.window_half_relevant_found_count
+            else 0.0
+        )
+        avg_requests_until_all_relevant = (
+            self.window_requests_until_all_relevant / self.window_all_relevant_found_count
+            if self.window_all_relevant_found_count
+            else 0.0
+        )
         window = {
             "window_index": len(self.windows),
             "event_start": self.window_start_event_index if self.window_start_event_index is not None else -1,
@@ -213,6 +247,10 @@ class MetricsTracker:
             "avg_retrieved_relevant_doc_count": avg_retrieved_relevant_doc_count,
             "avg_requests_until_first_relevant": avg_requests_until_first_relevant,
             "first_relevant_found_count": self.window_first_relevant_found_count,
+            "avg_requests_until_half_relevant": avg_requests_until_half_relevant,
+            "half_relevant_found_count": self.window_half_relevant_found_count,
+            "avg_requests_until_all_relevant": avg_requests_until_all_relevant,
+            "all_relevant_found_count": self.window_all_relevant_found_count,
             "skip_rate": skip_rate,
         }
         self.windows.append(window)
@@ -242,6 +280,10 @@ class MetricsTracker:
         self.window_retrieved_relevant_docs = 0
         self.window_requests_until_first_relevant = 0
         self.window_first_relevant_found_count = 0
+        self.window_requests_until_half_relevant = 0
+        self.window_half_relevant_found_count = 0
+        self.window_requests_until_all_relevant = 0
+        self.window_all_relevant_found_count = 0
         self.window_skipped_by_reason = {}
         self.window_start_event_index = None
         self.window_end_event_index = None
@@ -297,6 +339,16 @@ class MetricsTracker:
             if self.first_relevant_found_count
             else 0.0
         )
+        overall_avg_requests_until_half_relevant = (
+            self.total_requests_until_half_relevant / self.half_relevant_found_count
+            if self.half_relevant_found_count
+            else 0.0
+        )
+        overall_avg_requests_until_all_relevant = (
+            self.total_requests_until_all_relevant / self.all_relevant_found_count
+            if self.all_relevant_found_count
+            else 0.0
+        )
 
         payload: dict[str, object] = {
             "query_log_mode": self.query_log_mode,
@@ -328,6 +380,14 @@ class MetricsTracker:
                 overall_avg_requests_until_first_relevant
             ),
             "first_relevant_found_count": self.first_relevant_found_count,
+            "overall_avg_requests_until_half_relevant": (
+                overall_avg_requests_until_half_relevant
+            ),
+            "half_relevant_found_count": self.half_relevant_found_count,
+            "overall_avg_requests_until_all_relevant": (
+                overall_avg_requests_until_all_relevant
+            ),
+            "all_relevant_found_count": self.all_relevant_found_count,
             "overall_skip_rate": overall_skip_rate,
             "windows": self.windows,
         }

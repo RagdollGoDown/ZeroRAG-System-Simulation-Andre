@@ -710,6 +710,35 @@ class ReplicaOptimizationTests(unittest.TestCase):
         self.assertEqual(first_log["local_doc_vector_comparisons"], 2)
         self.assertEqual(first_log["total_vector_comparisons"], 12)
 
+    def test_metrics_tracker_averages_relevant_milestones_over_queries_reaching_them(
+        self,
+    ) -> None:
+        metrics = MetricsTracker(output_dir=self.temp_path / "milestone_metrics", window_size=10)
+        milestones = [(2, 3, 6), (4, 5, None), (None, None, None)]
+        for index, (first, half, all_) in enumerate(milestones):
+            metrics.log_query(
+                QueryLog(
+                    event_index=index,
+                    query_id=index,
+                    querier_peer_id=1,
+                    clicked_doc_id="",
+                    cycles_used=10,
+                    result="+" if first is not None else "-",
+                    termination_reason="cap",
+                    requests_until_first_relevant=first,
+                    requests_until_half_relevant=half,
+                    requests_until_all_relevant=all_,
+                )
+            )
+
+        payload = metrics.finalize()
+        self.assertEqual(payload["overall_avg_requests_until_half_relevant"], 4)
+        self.assertEqual(payload["half_relevant_found_count"], 2)
+        self.assertEqual(payload["overall_avg_requests_until_all_relevant"], 6)
+        self.assertEqual(payload["all_relevant_found_count"], 1)
+        self.assertEqual(payload["windows"][0]["avg_requests_until_half_relevant"], 4)
+        self.assertEqual(payload["windows"][0]["all_relevant_found_count"], 1)
+
     def test_metrics_tracker_window_mode_omits_per_query_log(self) -> None:
         output_dir = self.temp_path / "window_metrics"
         metrics = MetricsTracker(

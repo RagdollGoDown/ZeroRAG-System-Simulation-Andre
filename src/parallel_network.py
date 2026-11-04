@@ -16,6 +16,7 @@ from src.routing import (
     run_best_first_search,
     run_fanout_multi_relevant_search,
     run_fanout_search,
+    requests_until_retrieved,
 )
 
 
@@ -213,6 +214,18 @@ def _compute_event_delta(network: ZeroRAGNetwork, event: QueryEvent) -> EventDel
             ),
             # Single target: peers queried until the target was found.
             requests_until_first_relevant=search_result.requests_until_first_relevant,
+            requests_until_half_relevant=(
+                requests_until_retrieved(
+                    search_result, max(1, len(available_relevant_doc_ids) // 2)
+                )
+                if is_multi_relevant
+                else None
+            ),
+            requests_until_all_relevant=(
+                requests_until_retrieved(search_result, len(available_relevant_doc_ids))
+                if is_multi_relevant
+                else None
+            ),
         ),
         skip_reason=None,
         routed_query_deltas=routed_query_deltas,
