@@ -35,6 +35,7 @@ import argparse
 import csv
 import gzip
 import json
+import shutil
 import sys
 from collections import defaultdict
 from pathlib import Path
@@ -103,9 +104,23 @@ def _collect_positive_rows(
     return rows
 
 
-def _build_peer_id_map(rows: list[dict[str, object]]) -> dict[str, int]:
+def _build_peer_id_map(
+    rows: list[dict[str, object]],
+    *,
+    aggregate_peers: int | None = None,
+) -> dict[str, int]:
     unique_reviewer_ids = sorted({str(row["reviewer_id"]) for row in rows})
-    return {reviewer_id: idx for idx, reviewer_id in enumerate(unique_reviewer_ids)}
+    reviewer_ids = {
+        reviewer_id: idx for idx, reviewer_id in enumerate(unique_reviewer_ids)
+    }
+    if aggregate_peers is None:
+        return reviewer_ids
+    if aggregate_peers <= 0:
+        raise ValueError("aggregate_peers must be positive")
+    return {
+        reviewer_id: peer_id % aggregate_peers
+        for reviewer_id, peer_id in reviewer_ids.items()
+    }
 
 
 def _build_relevant_docs_by_qid(rows: list[dict[str, object]]) -> dict[int, set[str]]:
@@ -364,6 +379,7 @@ def precompute_amazon_artifacts(
     *,
     data_dir: Path | None = None,
     random_seed: int = 42,
+    aggregate_peers: int | None = None,
 ) -> dict[str, object]:
     if category == "all":
         raise SystemExit(
@@ -375,9 +391,14 @@ def precompute_amazon_artifacts(
     if data_dir is None:
         data_dir = resolve_dataset_dir("amazon", category)
     data_dir = Path(data_dir)
+    input_dir = data_dir
+    if aggregate_peers is not None:
+        if aggregate_peers <= 0:
+            raise ValueError("aggregate_peers must be positive")
+        data_dir = data_dir / f"aggregate_{aggregate_peers}"
 
-    benchmark_dir = data_dir / "benchmark"
-    metadata_path = data_dir / "metadata" / spec.ucsd_meta_filename
+    benchmark_dir = input_dir / "benchmark"
+    metadata_path = input_dir / "metadata" / spec.ucsd_meta_filename
     query_text_path = benchmark_dir / "query_text.txt.gz"
     train_qrels_path = benchmark_dir / "train.qrels.gz"
     test_qrels_path = benchmark_dir / "test.qrels.gz"
@@ -400,7 +421,10 @@ def precompute_amazon_artifacts(
         f"[amazon-precompute] kept {len(positive_rows):,} positive (reviewerID,query,asin) rows"
     )
 
-    peer_id_map = _build_peer_id_map(positive_rows)
+    peer_id_map = _build_peer_id_map(
+        positive_rows,
+        aggregate_peers=aggregate_peers,
+    )
     peer_id_map_path = data_dir / AMAZON_PEER_ID_MAP_FILENAME
     _write_peer_id_map(peer_id_map, peer_id_map_path)
     print(
@@ -409,7 +433,12 @@ def precompute_amazon_artifacts(
 
     needed_asins = {str(row["asin"]) for row in positive_rows}
     doc_metadata_path = data_dir / AMAZON_DOC_METADATA_FILENAME
-    found, missing = _stream_doc_metadata(metadata_path, needed_asins, doc_metadata_path)
+    source_doc_metadata_path = input_dir / AMAZON_DOC_METADATA_FILENAME
+    if aggregate_peers is not None and source_doc_metadata_path.exists():
+        shutil.copyfile(source_doc_metadata_path, doc_metadata_path)
+        found, missing = len(needed_asins), 0
+    else:
+        found, missing = _stream_doc_metadata(metadata_path, needed_asins, doc_metadata_path)
     print(
         f"[amazon-precompute] joined {found:,}/{len(needed_asins):,} asins from "
         f"UCSD metadata ({missing:,} missing)"
@@ -483,6 +512,7 @@ def precompute_amazon_artifacts(
 
     summary = {
         "category": category,
+        "aggregate_peers": aggregate_peers,
         "category_display_name": spec.display_name,
         "data_dir": str(data_dir),
         "random_seed": random_seed,
@@ -542,11 +572,21 @@ def main() -> None:
         default=42,
         help="Seed for randomized-timeline shuffling",
     )
+    parser.add_argument(
+        "--aggregate-peers",
+        type=int,
+        default=None,
+        help=(
+            "Pool deterministically mapped reviewers into this many aggregate "
+            "peers and write outputs under <data-dir>/aggregate_<N>/"
+        ),
+    )
     args = parser.parse_args()
     precompute_amazon_artifacts(
         args.category,
         data_dir=Path(args.data_dir) if args.data_dir else None,
         random_seed=args.random_seed,
+        aggregate_peers=args.aggregate_peers,
     )
 
 
