@@ -1409,6 +1409,9 @@ def main() -> None:
     graph_maintenance_stats = network.graph_maintenance_stats()
     if graph_maintenance_stats is not None:
         run_manifest["graph_maintenance_stats"] = graph_maintenance_stats
+    bucket_usage_stats = network.bucket_usage_stats()
+    if bucket_usage_stats is not None:
+        run_manifest["bucket_usage"] = bucket_usage_stats
     advertisement_stats = network.advertisement_stats()
     if advertisement_stats is not None:
         run_manifest["advertisement_stats"] = advertisement_stats

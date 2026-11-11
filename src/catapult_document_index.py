@@ -58,6 +58,7 @@ class CatapultGraphDocumentIndex:
         "build_comparisons",
         "update_comparisons",
         "consolidations",
+        "bucket_traffic",
         "catapults_enabled",
         "graph_min_size",
         "consolidate_fraction",
@@ -75,6 +76,7 @@ class CatapultGraphDocumentIndex:
         search_beam_width: int = 32,
         num_hash: int = 8,
         seed: int = 42,
+        bucket_traffic=None,
     ) -> None:
         self._catalog = DocumentCatalog()
         self._graph = None
@@ -82,6 +84,8 @@ class CatapultGraphDocumentIndex:
         self.build_comparisons = 0
         self.update_comparisons = 0
         self.consolidations = 0
+        # Optional src.bucket_usage.BucketTraffic for this peer's catapult buckets.
+        self.bucket_traffic = bucket_traffic
         self.catapults_enabled = catapults_enabled
         self.graph_min_size = graph_min_size
         self.consolidate_fraction = consolidate_fraction
@@ -158,6 +162,7 @@ class CatapultGraphDocumentIndex:
             beam_width=self.search_beam_width,
             start_keys=start_keys,
         )
+        self._count_bucket_traffic(query_embedding)
         if comparison_counts is not None:
             comparison_counts.neighbor_doc_vector_comparisons += result.dists_computed
             self._count_search_hash(comparison_counts)
@@ -189,6 +194,7 @@ class CatapultGraphDocumentIndex:
             beam_width=max(self.search_beam_width, k),
             start_keys=start_keys,
         )
+        self._count_bucket_traffic(query_embedding)
         if comparison_counts is not None:
             comparison_counts.local_doc_vector_comparisons += result.dists_computed
             comparison_counts.local_graph_searches += 1
@@ -199,6 +205,21 @@ class CatapultGraphDocumentIndex:
             (doc_id, 1.0 - float(distance) / 2.0)
             for doc_id, distance in zip(result.keys, result.distances)
         ]
+
+    def _count_bucket_traffic(self, query: np.ndarray) -> None:
+        """A catapult search reads its bucket and caches its best result there."""
+        if self.bucket_traffic is None or not self.catapults_enabled:
+            return
+        # Measurement only: hashes the query again, not counted as cost.
+        signature = self._graph.bucket_of(np.asarray(query, dtype=np.float32))
+        self.bucket_traffic.lookup(signature)
+        self.bucket_traffic.insert(signature)
+
+    def bucket_sizes(self) -> list[int]:
+        """Catapults cached in each bucket; empty without a graph or catapults."""
+        if self._graph is None:
+            return []
+        return list(self._graph.catapult_bucket_sizes())
 
     def _count_search_hash(self, comparison_counts: VectorComparisonCounts) -> None:
         if self.catapults_enabled:

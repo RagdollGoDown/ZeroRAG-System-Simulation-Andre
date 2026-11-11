@@ -215,6 +215,13 @@ class ZeroRAGNetwork:
         self.rng = np.random.default_rng(config.random_seed)
         # Graph build/update comparisons spent by seed_peer_docs (see graph_maintenance_stats).
         self.seeding_graph_comparisons = 0
+        # LSH bucket traffic per bucketed structure (see src/bucket_usage.py):
+        # network-wide lookups per bucket, and their spread every metrics_window events.
+        self._bucket_lookups: dict[str, np.ndarray] = {}
+        self._bucket_lookups_at_last_window: dict[str, np.ndarray] = {}
+        self._bucket_windows: dict[str, list[dict[str, object]]] = {}
+        self._events_seen = 0
+        self._events_at_last_window = 0
         self.search_profile = {
             "enabled": config.profile_search,
             "executed_queries": 0,
@@ -351,6 +358,9 @@ class ZeroRAGNetwork:
             num_hash=self.config.catapult_num_hash,
             bucket_capacity=self.config.catapult_bucket_capacity,
             seed=self.config.catapult_lsh_seed,
+            bucket_traffic=self._new_bucket_traffic(
+                "routed_query_memory", 2**self.config.catapult_num_hash
+            ),
         )
 
     def _new_document_index(self) -> DocumentIndex:
@@ -360,10 +370,13 @@ class ZeroRAGNetwork:
             return DocumentCatalog()
         from src.catapult_document_index import CatapultGraphDocumentIndex
 
-        return CatapultGraphDocumentIndex(
+        index = CatapultGraphDocumentIndex(
             catapults_enabled=self.config.document_index == "vamana_catapults",
             search_beam_width=self.config.graph_beam_width,
         )
+        if index.catapults_enabled:
+            index.bucket_traffic = self._new_bucket_traffic("local_catapults", 2**index.num_hash)
+        return index
 
     def _new_start_key_cache(self) -> StartKeyCache | None:
         """Build a peer's start-key cache; ``None`` sends no start keys."""
@@ -381,7 +394,57 @@ class ZeroRAGNetwork:
             num_hash=self.config.start_key_num_hash,
             bucket_capacity=self.config.start_key_bucket_capacity,
             seed=self.config.catapult_lsh_seed,
+            bucket_traffic=self._new_bucket_traffic(
+                "start_key_cache", 2**self.config.start_key_num_hash
+            ),
         )
+
+    def _new_bucket_traffic(self, kind: str, num_buckets: int):
+        from src.bucket_usage import BucketTraffic
+
+        shared = self._bucket_lookups.get(kind)
+        if shared is None:
+            shared = np.zeros(num_buckets, dtype=np.int64)
+            self._bucket_lookups[kind] = shared
+            self._bucket_lookups_at_last_window[kind] = shared.copy()
+            self._bucket_windows[kind] = []
+        return BucketTraffic(num_buckets, shared_lookups=shared)
+
+    def _snapshot_bucket_windows(self) -> None:
+        """Record how this window's bucket lookups spread, per bucketed structure."""
+        from src.bucket_usage import distribution_summary
+
+        for kind, lookups in self._bucket_lookups.items():
+            previous = self._bucket_lookups_at_last_window[kind]
+            summary = distribution_summary(lookups - previous)
+            self._bucket_windows[kind].append({"events_seen": self._events_seen, **summary})
+            self._bucket_lookups_at_last_window[kind] = lookups.copy()
+        self._events_at_last_window = self._events_seen
+
+    def bucket_usage_stats(self) -> dict[str, object] | None:
+        """Bucket traffic spread per bucketed structure; None when none is in use."""
+        from src.bucket_usage import structure_summary
+
+        if not self._bucket_lookups:
+            return None
+        if self._events_seen > self._events_at_last_window:
+            self._snapshot_bucket_windows()  # the last window, full or partial
+        structures = {
+            "routed_query_memory": lambda peer: peer.routed_query_memory,
+            "start_key_cache": lambda peer: peer.start_key_cache,
+            "local_catapults": lambda peer: peer.owned_doc_catalog,
+        }
+        stats: dict[str, object] = {}
+        for kind, shared in self._bucket_lookups.items():
+            owners = [structures[kind](peer) for peer in self.peers.values()]
+            owners = [owner for owner in owners if getattr(owner, "bucket_traffic", None) is not None]
+            stats[kind] = structure_summary(
+                [owner.bucket_traffic for owner in owners],
+                [owner.bucket_sizes() for owner in owners],
+                num_buckets=len(shared),
+                windows=self._bucket_windows[kind],
+            )
+        return stats
 
     def _new_advertisements(self, peer_id: int):
         if self.config.advertisement_size <= 0:
@@ -862,6 +925,10 @@ class ZeroRAGNetwork:
         )
 
     def process_event(self, event: QueryEvent, metrics: MetricsTracker) -> None:
+        if self._bucket_lookups:
+            if self._events_seen and self._events_seen % max(1, self.config.metrics_window) == 0:
+                self._snapshot_bucket_windows()
+            self._events_seen += 1
         self._apply_pending_ownership_injections(event.event_index)
         if event.user_id not in self.active_peer_ids:
             metrics.note_skipped_query("inactive_peer")

@@ -43,6 +43,7 @@ class CatapultStartKeyCache:
         "_record_k",
         "_max_keys",
         "_num_hash",
+        "bucket_traffic",
     )
 
     def __init__(
@@ -56,6 +57,7 @@ class CatapultStartKeyCache:
         num_hash: int = 8,
         bucket_capacity: int = 100,
         seed: int = 42,
+        bucket_traffic=None,
     ) -> None:
         """``max_keys=None`` sends up to ``record_k`` keys, one query's results."""
         if record_k < 1:
@@ -70,6 +72,15 @@ class CatapultStartKeyCache:
         self._record_k = record_k
         self._max_keys = record_k if max_keys is None else max_keys
         self._num_hash = num_hash
+        # Optional src.bucket_usage.BucketTraffic: lookups/insertions per bucket.
+        self.bucket_traffic = bucket_traffic
+
+    def bucket_sizes(self) -> list[int]:
+        """``(peer, doc)`` pairs currently cached in each bucket."""
+        return [
+            len(self._starter.catapults_in_bucket(signature))
+            for signature in range(self._starter.num_buckets)
+        ]
 
     @property
     def entries(self) -> list[tuple[int, str]]:
@@ -96,8 +107,11 @@ class CatapultStartKeyCache:
                 "start_key_cache_hash_dot_products", self._num_hash
             )
         # Newest first, so the cap keeps the latest response's closest docs.
+        selection = self._select(query_embedding)
+        if self.bucket_traffic is not None:
+            self.bucket_traffic.lookup(selection.signature)
         keys: list[str] = []
-        for key, doc_index in reversed(self._select(query_embedding).catapults):
+        for key, doc_index in reversed(selection.catapults):
             if key != peer_id:
                 continue
             keys.append(self._doc_id_at(doc_index))
@@ -113,6 +127,8 @@ class CatapultStartKeyCache:
         if not kept:
             return
         signature = self._select(query_embedding).signature
+        if self.bucket_traffic is not None:
+            self.bucket_traffic.insert(signature, count=len(kept))
         # Insert the closest doc last so it is the last of them to be evicted.
         for peer_id, doc_id in reversed(kept):
             self._starter.new_catapult(signature, peer_id, self._doc_index_of(doc_id))
