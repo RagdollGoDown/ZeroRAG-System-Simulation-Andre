@@ -90,3 +90,8 @@ ALL_SCENARIOS: tuple[str, ...] = (
 
 
 DEFAULT_SCENARIO = "empty_start_chronological"
+
+
+# TripClick peers get a precomputed inventory (precompute_tripclick.py), so
+# only seeded scenarios apply; the trace order is synthetic like PubMedQA's.
+TRIPCLICK_SUPPORTED_SCENARIOS: frozenset[str] = SEEDED_SCENARIOS

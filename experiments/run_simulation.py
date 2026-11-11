@@ -18,6 +18,12 @@ import uuid
 from datetime import datetime, timezone
 from pathlib import Path
 
+# Each hop scores small matrices (a peer's ~10^3 docs); BLAS spreading such a
+# matvec over every core is ~250x slower than 8 threads on a 70-core node
+# (2000x768: 6.9 ms vs 0.03 ms). Set before numpy loads; callers can override.
+for _var in ("OMP_NUM_THREADS", "OPENBLAS_NUM_THREADS", "MKL_NUM_THREADS"):
+    os.environ.setdefault(_var, "8")
+
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
 
 from src.path_defaults import default_experiments_registry  # noqa: E402
@@ -73,6 +79,7 @@ from src.scenarios import (  # noqa: E402  (sys.path mutation above is intention
     RUNTIME_SEARCHABLE_SCENARIOS,
     SEEDED_SCENARIOS,
     SYNTHETIC_SUPPORTED_SCENARIOS,
+    TRIPCLICK_SUPPORTED_SCENARIOS,
 )
 
 
@@ -205,7 +212,7 @@ def _default_seeded_peer_docs_path(*, dataset: str, amazon_category: str | None)
 
 
 # Datasets with a qid -> relevant doc ids file for retrieval_mode=multi_relevant.
-MULTI_RELEVANT_DATASETS = frozenset({"amazon", "synthetic"})
+MULTI_RELEVANT_DATASETS = frozenset({"amazon", "synthetic", "tripclick"})
 
 
 def _default_relevant_docs_by_qid_path(*, dataset: str, amazon_category: str | None) -> Path | None:
@@ -215,6 +222,31 @@ def _default_relevant_docs_by_qid_path(*, dataset: str, amazon_category: str | N
     from src.dataset import RELEVANT_DOC_IDS_BY_QID_FILENAME
 
     return resolve_dataset_dir(dataset, amazon_category) / RELEVANT_DOC_IDS_BY_QID_FILENAME
+
+
+def _apply_tripclick_default_paths(args: argparse.Namespace) -> None:
+    """Fill unset input paths from the precompute_tripclick.py output dir.
+
+    Explicit ``--metadata``/``--searchable-queries``/... flags still win. The
+    randomized trace is the default; pass ``--metadata
+    <dir>/events_log_order.csv.gz`` to replay events in TripClick log order.
+    """
+
+    from src.data_root import resolve_dataset_dir
+    from src.dataset import RELEVANT_DOC_IDS_BY_QID_FILENAME
+
+    tripclick_dir = Path(args.tripclick_dir) if args.tripclick_dir else resolve_dataset_dir("tripclick")
+    defaults = {
+        "metadata": tripclick_dir / "metadata_seeded_randomized.csv.gz",
+        "searchable_queries": tripclick_dir / "seeded_searchable_queries.csv.gz",
+        "embedding_manifest": tripclick_dir / "embeddings" / "manifest.json",
+        "seeded_peer_docs": tripclick_dir / "peer_future_doc_ids.json.gz",
+        "relevant_docs_by_qid": tripclick_dir / RELEVANT_DOC_IDS_BY_QID_FILENAME,
+    }
+    for name, path in defaults.items():
+        if getattr(args, name) is None:
+            setattr(args, name, str(path))
+    print(f"[tripclick] inputs from {tripclick_dir}")
 
 
 def _git_commit_or_none() -> str | None:
@@ -526,7 +558,7 @@ def main() -> None:
         "seeded_fixed_inventory",
         "seeded_randomized_timeline",
     )
-    dataset_choices = ("aol", "amazon", "mind", "synthetic", "pubmedqa")
+    dataset_choices = ("aol", "amazon", "mind", "synthetic", "pubmedqa", "tripclick")
     amazon_category_choices = tuple(sorted(AMAZON_CATEGORY_SPECS))
 
     parser = argparse.ArgumentParser(description="Run the ZeroRAG simulation")
@@ -548,6 +580,14 @@ def main() -> None:
         choices=amazon_category_choices,
         default=os.environ.get("LOW_COORD_DHT_AMAZON_CATEGORY", "cell_phones"),
         help="Amazon benchmark category (only used when --dataset=amazon)",
+    )
+    parser.add_argument(
+        "--tripclick-dir",
+        default=None,
+        help=(
+            "Output dir of precompute_tripclick.py (only used when --dataset=tripclick); "
+            "defaults to the resolved tripclick dataset dir"
+        ),
     )
     parser.add_argument(
         "--metadata",
@@ -912,6 +952,12 @@ def main() -> None:
             f"got --scenario={args.scenario}. PubMedQA events use synthetic timestamps "
             "so chronological scenarios do not apply."
         )
+    if args.dataset == "tripclick" and args.scenario not in TRIPCLICK_SUPPORTED_SCENARIOS:
+        raise SystemExit(
+            f"TripClick dataset only supports scenarios {sorted(TRIPCLICK_SUPPORTED_SCENARIOS)}; "
+            f"got --scenario={args.scenario}. Peers get a precomputed inventory and the "
+            "trace order is synthetic."
+        )
     if args.execution_mode == "epoch_parallel":
         if args.churn_mode != "none" or args.churn_schedule:
             raise SystemExit("churn ablations require --execution-mode=sequential")
@@ -952,6 +998,15 @@ def main() -> None:
             "[pubmedqa] aliasing scenario seeded_fixed_inventory -> "
             "seeded_randomized_timeline (synthetic trace has no real timeline)"
         )
+
+    if args.dataset == "tripclick" and args.scenario == "seeded_fixed_inventory":
+        args.scenario = "seeded_randomized_timeline"
+        print(
+            "[tripclick] aliasing scenario seeded_fixed_inventory -> "
+            "seeded_randomized_timeline (synthetic trace has no real timeline)"
+        )
+    if args.dataset == "tripclick":
+        _apply_tripclick_default_paths(args)
 
     amazon_category = args.amazon_category if args.dataset == "amazon" else None
     retrieval_mode = args.retrieval_mode

@@ -38,6 +38,7 @@ DATASET_MARKERS: dict[str, tuple[str, ...]] = {
     "mind": ("events.csv", "raw/train/news.tsv"),
     "synthetic": ("events.csv",),
     "pubmedqa": ("events.csv",),
+    "tripclick": ("events.csv",),
 }
 
 
@@ -78,6 +79,10 @@ def _dataset_relative_path(dataset: str, category: str | None) -> Path:
         if category is not None:
             raise ValueError("pubmedqa does not accept a category argument")
         return Path("pubmedqa")
+    if dataset == "tripclick":
+        if category is not None:
+            raise ValueError("tripclick does not accept a category argument")
+        return Path("tripclick")
     raise ValueError(f"unknown dataset {dataset!r}")
 
 
