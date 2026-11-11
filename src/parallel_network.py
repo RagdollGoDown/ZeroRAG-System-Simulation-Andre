@@ -326,11 +326,21 @@ class ZeroRAGEpochParallelDriver:
             self._apply_delta(delta, metrics)
 
     def _apply_delta(self, delta: EventDelta, metrics: MetricsTracker) -> None:
+        # Stored before logging so the graph work it causes is charged to this
+        # query, as in the sequential path.
+        graph_update_comparisons = 0
+        if self.network.config.retrieval_mode != "multi_relevant":
+            querier_index = self.network.peers[delta.event.user_id].owned_doc_catalog
+            before = querier_index.maintenance_comparisons
+            self.network._store_clicked_doc(delta.event.user_id, delta.event.clicked_doc_id)
+            graph_update_comparisons = querier_index.maintenance_comparisons - before
+
         if delta.skip_reason is not None:
             metrics.note_skipped_query(delta.skip_reason)
         else:
             if delta.query_log is None:
                 raise RuntimeError(f"Missing query log for event_index={delta.event_index}")
+            delta.query_log.graph_update_comparisons = graph_update_comparisons
             metrics.log_query(delta.query_log)
             for routed_delta in delta.routed_query_deltas:
                 self.network.peers[routed_delta.peer_id].record_routed_query(
@@ -342,9 +352,6 @@ class ZeroRAGEpochParallelDriver:
                 and delta.connect_peer_id != delta.event.user_id
             ):
                 self.network.add_connection(delta.event.user_id, delta.connect_peer_id)
-
-        if self.network.config.retrieval_mode != "multi_relevant":
-            self.network._store_clicked_doc(delta.event.user_id, delta.event.clicked_doc_id)
 
         self.summary.total_worker_search_seconds += delta.search_seconds
         self.summary.max_worker_search_seconds = max(

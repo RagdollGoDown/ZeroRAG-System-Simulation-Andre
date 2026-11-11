@@ -10,7 +10,7 @@ from typing import Iterable
 import numpy as np
 
 from src.dataset import QueryEvent
-from src.metrics import MetricsTracker, QueryLog
+from src.metrics import USAGE_FIELDS, MetricsTracker, QueryLog
 from src.peer import (
     DocumentCatalog,
     DocumentIndex,
@@ -213,6 +213,8 @@ class ZeroRAGNetwork:
         self.doc_lookup = doc_lookup
         self.config = config
         self.rng = np.random.default_rng(config.random_seed)
+        # Graph build/update comparisons spent by seed_peer_docs (see graph_maintenance_stats).
+        self.seeding_graph_comparisons = 0
         self.search_profile = {
             "enabled": config.profile_search,
             "executed_queries": 0,
@@ -416,6 +418,37 @@ class ZeroRAGNetwork:
             "advertised_docs_max": int(advertised.max()),
         }
 
+    def _graph_indexes(self) -> list:
+        return [
+            peer.owned_doc_catalog
+            for peer in self.peers.values()
+            if hasattr(peer.owned_doc_catalog, "build_comparisons")
+        ]
+
+    def _total_graph_maintenance(self) -> int:
+        return int(sum(index.maintenance_comparisons for index in self._graph_indexes()))
+
+    def graph_maintenance_stats(self) -> dict[str, int] | None:
+        """Graph build/update comparisons summed over peers; None without graph indexes.
+
+        ``seeding_comparisons`` is the startup cost of loading the seeded docs;
+        ``run_comparisons`` is everything after (stored search results, churn
+        replacements, ownership injections). Per-query charges are in the query log.
+        """
+        indexes = self._graph_indexes()
+        if not indexes:
+            return None
+        total = self._total_graph_maintenance()
+        seeding = min(self.seeding_graph_comparisons, total)
+        return {
+            "peers_with_graph": sum(1 for index in indexes if index.graph is not None),
+            "seeding_comparisons": seeding,
+            "run_comparisons": total - seeding,
+            "build_comparisons": int(sum(index.build_comparisons for index in indexes)),
+            "update_comparisons": int(sum(index.update_comparisons for index in indexes)),
+            "consolidations": int(sum(index.consolidations for index in indexes)),
+        }
+
     def add_peer(self, peer_id: int) -> Peer:
         peer = self.peers.get(peer_id)
         if peer is None:
@@ -572,6 +605,9 @@ class ZeroRAGNetwork:
 
         self._invalidate_availability_cache()
         self.build_advertisements()
+        # Graph work spent loading the seeded docs (a build at graph_min_size docs,
+        # then one upsert per further doc): startup cost, charged to no query.
+        self.seeding_graph_comparisons = self._total_graph_maintenance()
         return {
             "seeded_peer_count": seeded_peer_count,
             "seeded_doc_assignments": seeded_doc_assignments,
@@ -707,6 +743,11 @@ class ZeroRAGNetwork:
             if cache is not None
             else None
         )
+        if cache is not None and comparison_counts is not None:
+            comparison_counts.start_key_lookups += 1
+            if start_keys:
+                comparison_counts.start_key_hits += 1
+                comparison_counts.start_keys_sent += len(start_keys)
         response = self.peers[peer_id].respond_to_query(
             query_embedding=query_embedding,
             query_index=query_index,
@@ -723,6 +764,10 @@ class ZeroRAGNetwork:
             local_search_k=self.config.local_search_k if searches else None,
             start_keys=start_keys,
         )
+        if start_keys and comparison_counts is not None:
+            comparison_counts.start_keys_in_results += len(
+                set(start_keys).intersection(response.searched_doc_ids)
+            )
         return response
 
     def _run_random_user_probe(
@@ -933,6 +978,16 @@ class ZeroRAGNetwork:
                 self.search_profile["max_search_seconds"],
                 elapsed,
             )
+        graph_update_comparisons = 0
+        if not is_multi_relevant and search_result.result_symbol == "+":
+            # Successful retrieval is the only path by which a queried doc spreads.
+            # Stored before logging so the graph work it causes is charged to this
+            # query; it does not depend on the overlay update below.
+            querier_index = self.peers[event.user_id].owned_doc_catalog
+            before = querier_index.maintenance_comparisons
+            self._store_clicked_doc(event.user_id, event.clicked_doc_id)
+            graph_update_comparisons = querier_index.maintenance_comparisons - before
+
         metrics.log_query(
             QueryLog(
                 event_index=event.event_index,
@@ -961,6 +1016,8 @@ class ZeroRAGNetwork:
                     comparison_counts.document_index_hash_dot_products
                 ),
                 total_hash_dot_products=comparison_counts.total_hash_dot_products,
+                graph_update_comparisons=graph_update_comparisons,
+                **{name: getattr(comparison_counts, name) for name in USAGE_FIELDS},
                 relevant_doc_count=len(relevant_doc_ids) if is_multi_relevant else 0,
                 available_relevant_doc_count=(
                     len(available_relevant_doc_ids) if is_multi_relevant else 0
@@ -1004,10 +1061,6 @@ class ZeroRAGNetwork:
             and connect_peer_id != event.user_id
         ):
             self.add_connection(event.user_id, connect_peer_id)
-
-        if not is_multi_relevant and search_result.result_symbol == "+":
-            # Successful retrieval is the only path by which a queried doc spreads.
-            self._store_clicked_doc(event.user_id, event.clicked_doc_id)
 
 
 # Backward-compatible import name for existing Slurm scripts, tests, and notebooks.

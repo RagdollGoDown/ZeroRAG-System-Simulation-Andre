@@ -24,6 +24,8 @@ class DocumentIndex(Protocol):
     """
 
     size: int
+    # Comparisons spent inserting/removing docs so far (0 for an exact scan).
+    maintenance_comparisons: int
 
     def upsert(self, doc_id: str, embedding: np.ndarray) -> None: ...
 
@@ -56,6 +58,9 @@ class DocumentIndex(Protocol):
 @dataclass(slots=True)
 class DocumentCatalog:
     """Exact-scan ``DocumentIndex`` over a dense, growable vector matrix."""
+
+    # Inserting into an exact scan compares nothing (see the graph index).
+    maintenance_comparisons = 0
 
     doc_ids: list[str] = field(default_factory=list)
     row_by_doc_id: dict[str, int] = field(default_factory=dict)
@@ -164,6 +169,11 @@ class VectorComparisonCounts:
     is hashed once and its signature travels with it: the routed-query memory
     and the start-key cache are each charged one hash per query, however many
     peers look the query up. A graph with catapults hashes on every search.
+
+    The usage counters below are not vector work and enter no total. A graph
+    search "used catapults" when a result descends from a catapult or from a
+    start key the querier sent (Catapult's ``used_catapults`` does not tell the
+    two apart), so read it per variant: catapults only, or start keys only.
     """
 
     local_doc_vector_comparisons: int = 0
@@ -172,6 +182,15 @@ class VectorComparisonCounts:
     routed_query_memory_hash_dot_products: int = 0
     start_key_cache_hash_dot_products: int = 0
     document_index_hash_dot_products: int = 0
+    # Graph searches of a queried peer's own docs, and how many used a catapult/start key.
+    local_graph_searches: int = 0
+    local_graph_searches_used_catapults: int = 0
+    # Start-key cache: lookups for a queried peer, lookups that had keys, keys sent,
+    # and sent keys that ended up in that peer's top-k.
+    start_key_lookups: int = 0
+    start_key_hits: int = 0
+    start_keys_sent: int = 0
+    start_keys_in_results: int = 0
 
     @property
     def doc_vector_comparisons(self) -> int:

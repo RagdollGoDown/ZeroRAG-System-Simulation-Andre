@@ -5,6 +5,30 @@ from dataclasses import asdict, dataclass
 from pathlib import Path
 from typing import TextIO
 
+# QueryLog usage counters, copied from VectorComparisonCounts by name.
+USAGE_FIELDS = (
+    "local_graph_searches",
+    "local_graph_searches_used_catapults",
+    "start_key_lookups",
+    "start_key_hits",
+    "start_keys_sent",
+    "start_keys_in_results",
+)
+# Usage rates reported per window and per run: name -> (numerator, denominator).
+USAGE_RATES = {
+    "local_catapult_usage_rate": ("local_graph_searches_used_catapults", "local_graph_searches"),
+    "start_key_hit_rate": ("start_key_hits", "start_key_lookups"),
+    "start_key_result_rate": ("start_keys_in_results", "start_keys_sent"),
+}
+
+
+def _usage_rates(sums: dict[str, int], prefix: str) -> dict[str, float | None]:
+    """Ratios of summed counters; None when the denominator is 0 (nothing to rate)."""
+    return {
+        f"{prefix}{name}": (sums[numerator] / sums[denominator] if sums[denominator] else None)
+        for name, (numerator, denominator) in USAGE_RATES.items()
+    }
+
 
 @dataclass(slots=True)
 class QueryLog:
@@ -25,6 +49,16 @@ class QueryLog:
     start_key_cache_hash_dot_products: int = 0
     document_index_hash_dot_products: int = 0
     total_hash_dot_products: int = 0
+    # Graph build/upsert/consolidate comparisons caused by this query (storing a
+    # found doc), not part of total_vector_comparisons. Startup builds are per run.
+    graph_update_comparisons: int = 0
+    # Catapult / start-key usage (see VectorComparisonCounts), not vector work.
+    local_graph_searches: int = 0
+    local_graph_searches_used_catapults: int = 0
+    start_key_lookups: int = 0
+    start_key_hits: int = 0
+    start_keys_sent: int = 0
+    start_keys_in_results: int = 0
     relevant_doc_count: int = 0
     available_relevant_doc_count: int = 0
     retrieved_relevant_doc_count: int = 0
@@ -45,6 +79,9 @@ class MetricsTracker:
         "document_index_hash_dot_products",
         "total_hash_dot_products",
     )
+    # Tracked per query, averaged, and kept out of total_vector_comparisons:
+    # hashing and graph-update costs, and catapult / start-key usage counts.
+    SEPARATE_COST_FIELDS = HASH_FIELDS + ("graph_update_comparisons",) + USAGE_FIELDS
 
     def __init__(
         self,
@@ -75,7 +112,7 @@ class MetricsTracker:
         self.total_neighbor_doc_vector_comparisons = 0
         self.total_routed_query_memory_comparisons = 0
         self.total_vector_comparisons = 0
-        self.total_hash_dot_products = dict.fromkeys(self.HASH_FIELDS, 0)
+        self.total_separate_costs = dict.fromkeys(self.SEPARATE_COST_FIELDS, 0)
         self.total_available_relevant_docs = 0
         self.total_retrieved_relevant_docs = 0
         self.total_requests_until_first_relevant = 0
@@ -95,7 +132,7 @@ class MetricsTracker:
         self.window_neighbor_doc_vector_comparisons = 0
         self.window_routed_query_memory_comparisons = 0
         self.window_total_vector_comparisons = 0
-        self.window_hash_dot_products = dict.fromkeys(self.HASH_FIELDS, 0)
+        self.window_separate_costs = dict.fromkeys(self.SEPARATE_COST_FIELDS, 0)
         self.window_available_relevant_docs = 0
         self.window_retrieved_relevant_docs = 0
         self.window_requests_until_first_relevant = 0
@@ -133,10 +170,10 @@ class MetricsTracker:
             query_log.routed_query_memory_comparisons
         )
         self.total_vector_comparisons += query_log.total_vector_comparisons
-        for name in self.HASH_FIELDS:
+        for name in self.SEPARATE_COST_FIELDS:
             value = getattr(query_log, name)
-            self.total_hash_dot_products[name] += value
-            self.window_hash_dot_products[name] += value
+            self.total_separate_costs[name] += value
+            self.window_separate_costs[name] += value
         self.total_available_relevant_docs += query_log.available_relevant_doc_count
         self.total_retrieved_relevant_docs += query_log.retrieved_relevant_doc_count
         if query_log.requests_until_first_relevant is not None:
@@ -261,12 +298,13 @@ class MetricsTracker:
             "avg_total_vector_comparisons": avg_total_vector_comparisons,
             **{
                 f"avg_{name}": (
-                    self.window_hash_dot_products[name] / self.window_executed
+                    self.window_separate_costs[name] / self.window_executed
                     if self.window_executed
                     else 0.0
                 )
-                for name in self.HASH_FIELDS
+                for name in self.SEPARATE_COST_FIELDS
             },
+            **_usage_rates(self.window_separate_costs, prefix=""),
             "retrieval_recall": retrieval_recall,
             "available_relevant_doc_count": self.window_available_relevant_docs,
             "retrieved_relevant_doc_count": self.window_retrieved_relevant_docs,
@@ -302,7 +340,7 @@ class MetricsTracker:
         self.window_neighbor_doc_vector_comparisons = 0
         self.window_routed_query_memory_comparisons = 0
         self.window_total_vector_comparisons = 0
-        self.window_hash_dot_products = dict.fromkeys(self.HASH_FIELDS, 0)
+        self.window_separate_costs = dict.fromkeys(self.SEPARATE_COST_FIELDS, 0)
         self.window_available_relevant_docs = 0
         self.window_retrieved_relevant_docs = 0
         self.window_requests_until_first_relevant = 0
@@ -399,12 +437,13 @@ class MetricsTracker:
             "overall_avg_total_vector_comparisons": overall_avg_total_vector_comparisons,
             **{
                 f"overall_avg_{name}": (
-                    self.total_hash_dot_products[name] / self.executed_queries
+                    self.total_separate_costs[name] / self.executed_queries
                     if self.executed_queries
                     else 0.0
                 )
-                for name in self.HASH_FIELDS
+                for name in self.SEPARATE_COST_FIELDS
             },
+            **_usage_rates(self.total_separate_costs, prefix="overall_"),
             "overall_retrieval_recall": overall_retrieval_recall,
             "total_available_relevant_doc_count": self.total_available_relevant_docs,
             "total_retrieved_relevant_doc_count": self.total_retrieved_relevant_docs,

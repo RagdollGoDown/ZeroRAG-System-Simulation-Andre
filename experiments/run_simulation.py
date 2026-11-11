@@ -1406,6 +1406,9 @@ def main() -> None:
     }
     if seeded_stats is not None:
         run_manifest["seeded_stats"] = seeded_stats
+    graph_maintenance_stats = network.graph_maintenance_stats()
+    if graph_maintenance_stats is not None:
+        run_manifest["graph_maintenance_stats"] = graph_maintenance_stats
     advertisement_stats = network.advertisement_stats()
     if advertisement_stats is not None:
         run_manifest["advertisement_stats"] = advertisement_stats
