@@ -2,9 +2,12 @@ from __future__ import annotations
 
 from collections import OrderedDict, deque
 from dataclasses import dataclass, field
-from typing import Callable, Collection, Protocol, Sequence
+from typing import TYPE_CHECKING, Callable, Collection, Protocol, Sequence
 
 import numpy as np
+
+if TYPE_CHECKING:
+    from src.advertisements import AdvertisementSet
 
 
 class DocumentIndex(Protocol):
@@ -336,6 +339,8 @@ class Peer:
     connections: deque[int] = field(default_factory=deque)
     routed_query_memory: RoutedQueryMemory | None = None
     start_key_cache: StartKeyCache | None = None
+    # Capped advertisements neighbors score; None scores every owned document.
+    advertisements: AdvertisementSet | None = None
     query_counter: int = 0
 
     def __post_init__(self) -> None:
@@ -364,17 +369,24 @@ class Peer:
             self.owned_doc_catalog.upsert(doc_id, vector)
             self.fifo_order[doc_id] = None
             self.fifo_order.move_to_end(doc_id)
+            self._note_advertisement_change()
             return None
 
         self.owned_docs[doc_id] = vector
         self.owned_doc_catalog.upsert(doc_id, vector)
         self.fifo_order[doc_id] = None
+        self._note_advertisement_change()
         if self.max_owned_docs > 0 and len(self.owned_docs) > self.max_owned_docs:
             evicted_doc_id, _ = self.fifo_order.popitem(last=False)
             del self.owned_docs[evicted_doc_id]
             self.owned_doc_catalog.remove(evicted_doc_id)
+            self._note_advertisement_change()
             return evicted_doc_id
         return None
+
+    def _note_advertisement_change(self) -> None:
+        if self.advertisements is not None:
+            self.advertisements.note_change()
 
     def add_owned_doc_id(self, doc_id: str) -> None:
         """Record ownership without indexing a vector (id-only random-walk probes)."""
@@ -386,6 +398,8 @@ class Peer:
         self.owned_docs.clear()
         self.owned_doc_catalog.clear()
         self.fifo_order.clear()
+        if self.advertisements is not None:
+            self.advertisements.invalidate()
 
     def add_connection(self, neighbor_id: int) -> int | None:
         if neighbor_id == self.peer_id or neighbor_id in self.connections:
@@ -411,6 +425,15 @@ class Peer:
         comparison_counts: VectorComparisonCounts | None = None,
         start_keys: list[str] | None = None,
     ) -> Referral | None:
+        """Score this peer for a neighbor: its advertisements if capped, else every doc."""
+        if self.advertisements is not None:
+            return self.advertisements.best_referral(
+                owned_docs=self.owned_docs,
+                peer_id=self.peer_id,
+                query_embedding=query_embedding,
+                source=source,
+                comparison_counts=comparison_counts,
+            )
         return self.owned_doc_catalog.best_referral(
             peer_id=self.peer_id,
             query_embedding=query_embedding,

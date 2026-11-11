@@ -623,6 +623,27 @@ def main() -> None:
     )
     parser.add_argument("--random-seed", type=int, default=42)
     parser.add_argument(
+        "--advertisement-size",
+        type=int,
+        default=0,
+        help=(
+            "Documents each peer advertises to its neighbors (k-medoids of its docs); "
+            "neighbors score a query against these only. 0 = every owned doc"
+        ),
+    )
+    parser.add_argument(
+        "--advertisement-refresh-fraction",
+        type=float,
+        default=0.1,
+        help="Recompute a peer's advertisements once its changed docs exceed this fraction",
+    )
+    parser.add_argument(
+        "--advertisement-kmeans-iters",
+        type=int,
+        default=20,
+        help="Spherical k-means iterations when choosing advertisements",
+    )
+    parser.add_argument(
         "--max-routed-queries",
         type=int,
         default=1000,
@@ -1130,6 +1151,9 @@ def main() -> None:
         metrics_window=args.metrics_window,
         random_seed=args.random_seed,
         max_routed_queries=args.max_routed_queries,
+        advertisement_size=args.advertisement_size,
+        advertisement_refresh_fraction=args.advertisement_refresh_fraction,
+        advertisement_kmeans_iters=args.advertisement_kmeans_iters,
         routed_query_memory=args.routed_query_memory,
         catapult_num_hash=args.catapult_num_hash,
         catapult_bucket_capacity=args.catapult_bucket_capacity,
@@ -1330,6 +1354,9 @@ def main() -> None:
             "metrics_window": config.metrics_window,
             "random_seed": config.random_seed,
             "max_routed_queries": config.max_routed_queries,
+            "advertisement_size": config.advertisement_size,
+            "advertisement_refresh_fraction": config.advertisement_refresh_fraction,
+            "advertisement_kmeans_iters": config.advertisement_kmeans_iters,
             "routed_query_memory": config.routed_query_memory,
             "catapult_num_hash": config.catapult_num_hash,
             "catapult_bucket_capacity": config.catapult_bucket_capacity,
@@ -1379,6 +1406,9 @@ def main() -> None:
     }
     if seeded_stats is not None:
         run_manifest["seeded_stats"] = seeded_stats
+    advertisement_stats = network.advertisement_stats()
+    if advertisement_stats is not None:
+        run_manifest["advertisement_stats"] = advertisement_stats
     (output_dir / "run_manifest.json").write_text(
         json.dumps(run_manifest, indent=2, default=str), encoding="utf-8"
     )

@@ -70,6 +70,11 @@ class SimulationConfig:
     start_key_record_k: int | None = None
     # Start keys sent per query; None sends up to the record count.
     start_key_max_keys: int | None = None
+    # Advertisements neighbors score per peer (k-medoids); 0 scores every owned doc.
+    advertisement_size: int = 0
+    # Rebuild once changed docs exceed this fraction of the peer's doc count.
+    advertisement_refresh_fraction: float = 0.1
+    advertisement_kmeans_iters: int = 20
     max_owned_docs: int = 0
     profile_search: bool = False
     churn_mode: str = "none"
@@ -121,6 +126,12 @@ class SimulationConfig:
             if self.selection_mode == "random_walk":
                 # Random-walk probes check owned-doc ids and may hold no vectors.
                 raise ValueError("local_hit_mode='search' does not support selection_mode='random_walk'")
+        if self.advertisement_size < 0:
+            raise ValueError("advertisement_size must be >= 0")
+        if self.advertisement_refresh_fraction < 0:
+            raise ValueError("advertisement_refresh_fraction must be >= 0")
+        if self.advertisement_kmeans_iters < 1:
+            raise ValueError("advertisement_kmeans_iters must be >= 1")
         if self.start_key_cache not in {"none", "catapult_buckets"}:
             raise ValueError(f"Unsupported start_key_cache={self.start_key_cache!r}")
         if self.start_key_cache != "none" and self.local_hit_mode != "search":
@@ -219,6 +230,7 @@ class ZeroRAGNetwork:
                 routed_query_memory=self._new_routed_query_memory(),
                 owned_doc_catalog=self._new_document_index(),
                 start_key_cache=self._new_start_key_cache(),
+                advertisements=self._new_advertisements(peer_id),
             )
             if (
                 self.PROGRESS_LOG_INTERVAL > 0
@@ -369,6 +381,41 @@ class ZeroRAGNetwork:
             seed=self.config.catapult_lsh_seed,
         )
 
+    def _new_advertisements(self, peer_id: int):
+        if self.config.advertisement_size <= 0:
+            return None
+        from src.advertisements import AdvertisementSet
+
+        return AdvertisementSet(
+            size=self.config.advertisement_size,
+            refresh_fraction=self.config.advertisement_refresh_fraction,
+            kmeans_iters=self.config.advertisement_kmeans_iters,
+            seed=self.config.random_seed,
+            peer_id=peer_id,
+        )
+
+    def build_advertisements(self) -> None:
+        """Compute every peer's advertisements now (after seeding), not at first lookup."""
+        for peer in self.peers.values():
+            if peer.advertisements is not None and peer.owned_docs:
+                peer.advertisements.rebuild(peer.owned_docs)
+
+    def advertisement_stats(self) -> dict[str, float | int] | None:
+        """Per-run advertisement cost and size; None when advertisements are uncapped."""
+        sets = [peer.advertisements for peer in self.peers.values() if peer.advertisements is not None]
+        if not sets:
+            return None
+        advertised = np.asarray([len(ads.doc_ids) for ads in sets], dtype=np.int64)
+        return {
+            "advertisement_size": self.config.advertisement_size,
+            "peers": len(sets),
+            "builds": int(sum(ads.builds for ads in sets)),
+            "build_comparisons": int(sum(ads.build_comparisons for ads in sets)),
+            "advertised_docs_mean": float(advertised.mean()),
+            "advertised_docs_min": int(advertised.min()),
+            "advertised_docs_max": int(advertised.max()),
+        }
+
     def add_peer(self, peer_id: int) -> Peer:
         peer = self.peers.get(peer_id)
         if peer is None:
@@ -380,6 +427,7 @@ class ZeroRAGNetwork:
                 routed_query_memory=self._new_routed_query_memory(),
                 owned_doc_catalog=self._new_document_index(),
                 start_key_cache=self._new_start_key_cache(),
+                advertisements=self._new_advertisements(peer_id),
             )
             self.peers[peer_id] = peer
         self.active_peer_ids.add(peer_id)
@@ -523,6 +571,7 @@ class ZeroRAGNetwork:
                 seeded_peer_count += 1
 
         self._invalidate_availability_cache()
+        self.build_advertisements()
         return {
             "seeded_peer_count": seeded_peer_count,
             "seeded_doc_assignments": seeded_doc_assignments,
