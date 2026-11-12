@@ -421,6 +421,45 @@ class ZeroRAGNetwork:
             self._bucket_lookups_at_last_window[kind] = lookups.copy()
         self._events_at_last_window = self._events_seen
 
+    def routed_query_memory_fill_stats(self) -> dict[str, object] | None:
+        """How full the peers' routed-query memories got, read once at the end of a run.
+
+        ``removed`` is ``inserts - entries``: evictions for the linear memory; for
+        the bucket memory also repeats of a pair already cached (kept once).
+        """
+        memories = [
+            peer.routed_query_memory
+            for peer in self.peers.values()
+            if hasattr(peer.routed_query_memory, "inserts")
+        ]
+        if not memories:
+            return None
+
+        def block(values: list[int]) -> dict[str, float | int]:
+            array = np.asarray(values, dtype=np.int64)
+            return {
+                "total": int(array.sum()),
+                "mean": float(array.mean()),
+                "median": float(np.median(array)),
+                "min": int(array.min()),
+                "max": int(array.max()),
+            }
+
+        entries = [memory.entry_count for memory in memories]
+        inserts = [memory.inserts for memory in memories]
+        capacity = memories[0].capacity
+        return {
+            "kind": self.config.routed_query_memory,
+            "capacity_per_peer": capacity,
+            "peers": len(memories),
+            "entries": block(entries),
+            "full_peer_share": (
+                float(np.mean([count >= capacity for count in entries])) if capacity else None
+            ),
+            "inserts": block(inserts),
+            "removed": block([insert - entry for insert, entry in zip(inserts, entries)]),
+        }
+
     def bucket_usage_stats(self) -> dict[str, object] | None:
         """Bucket traffic spread per bucketed structure; None when none is in use."""
         from src.bucket_usage import structure_summary

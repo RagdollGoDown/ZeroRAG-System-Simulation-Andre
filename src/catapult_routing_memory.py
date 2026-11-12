@@ -34,7 +34,14 @@ from src.peer import Referral, RoutedQuery, VectorComparisonCounts
 
 
 class CatapultBucketRoutedQueryMemory:
-    __slots__ = ("_starter", "_resolve_query_embedding", "_num_hash", "bucket_traffic")
+    __slots__ = (
+        "_starter",
+        "_resolve_query_embedding",
+        "_num_hash",
+        "_bucket_capacity",
+        "bucket_traffic",
+        "inserts",
+    )
 
     def __init__(
         self,
@@ -51,8 +58,21 @@ class CatapultBucketRoutedQueryMemory:
         self._starter = PairEngineStarter(num_hash, bucket_capacity, dim, seed=seed)
         self._resolve_query_embedding = resolve_query_embedding
         self._num_hash = num_hash
+        self._bucket_capacity = bucket_capacity
         # Optional src.bucket_usage.BucketTraffic: lookups/insertions per bucket.
         self.bucket_traffic = bucket_traffic
+        # Routed queries recorded; inserts - entry_count were evicted, or were
+        # repeats of a pair already cached (an LRU bucket keeps one copy).
+        self.inserts = 0
+
+    @property
+    def capacity(self) -> int:
+        """Most routed queries this memory can hold: every bucket full."""
+        return (2**self._num_hash) * self._bucket_capacity
+
+    @property
+    def entry_count(self) -> int:
+        return len(self._starter.entries())
 
     def bucket_sizes(self) -> list[int]:
         """Routed queries currently cached in each bucket."""
@@ -118,6 +138,7 @@ class CatapultBucketRoutedQueryMemory:
         ).signature
         if self.bucket_traffic is not None:
             self.bucket_traffic.insert(signature)
+        self.inserts += 1
         self._starter.new_catapult(
             signature, routed_query.query_index, routed_query.original_peer_id
         )

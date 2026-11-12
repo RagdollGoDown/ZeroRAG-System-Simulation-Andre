@@ -1409,6 +1409,9 @@ def main() -> None:
     graph_maintenance_stats = network.graph_maintenance_stats()
     if graph_maintenance_stats is not None:
         run_manifest["graph_maintenance_stats"] = graph_maintenance_stats
+    routed_query_memory_fill = network.routed_query_memory_fill_stats()
+    if routed_query_memory_fill is not None:
+        run_manifest["routed_query_memory_fill"] = routed_query_memory_fill
     bucket_usage_stats = network.bucket_usage_stats()
     if bucket_usage_stats is not None:
         run_manifest["bucket_usage"] = bucket_usage_stats

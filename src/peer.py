@@ -313,6 +313,18 @@ class LinearRoutedQueryMemory:
 
     max_entries: int = 1000
     entries: list[RoutedQuery] = field(default_factory=list)
+    # Fill counters for the run summary: queries recorded, and entries dropped
+    # because the memory was full.
+    inserts: int = 0
+    evictions: int = 0
+
+    @property
+    def capacity(self) -> int | None:
+        return self.max_entries if self.max_entries > 0 else None
+
+    @property
+    def entry_count(self) -> int:
+        return len(self.entries)
 
     def referrals(
         self,
@@ -342,7 +354,9 @@ class LinearRoutedQueryMemory:
 
     def record(self, routed_query: RoutedQuery) -> None:
         self.entries.append(routed_query)
+        self.inserts += 1
         if self.max_entries > 0 and len(self.entries) > self.max_entries:
+            self.evictions += len(self.entries) - self.max_entries
             self.entries = self.entries[-self.max_entries :]
 
 
