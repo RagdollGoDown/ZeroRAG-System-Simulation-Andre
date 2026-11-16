@@ -199,6 +199,7 @@ def _compute_event_delta(network: ZeroRAGNetwork, event: QueryEvent) -> EventDel
             routed_query_memory_comparisons=(
                 comparison_counts.routed_query_memory_comparisons
             ),
+            start_key_cache_comparisons=comparison_counts.start_key_cache_comparisons,
             total_vector_comparisons=comparison_counts.total_vector_comparisons,
             routed_query_memory_hash_dot_products=(
                 comparison_counts.routed_query_memory_hash_dot_products

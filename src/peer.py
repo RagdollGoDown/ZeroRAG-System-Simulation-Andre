@@ -180,6 +180,7 @@ class VectorComparisonCounts:
     neighbor_doc_vector_comparisons: int = 0
     routed_query_memory_comparisons: int = 0
     routed_query_memory_hash_dot_products: int = 0
+    start_key_cache_comparisons: int = 0
     start_key_cache_hash_dot_products: int = 0
     document_index_hash_dot_products: int = 0
     # Graph searches of a queried peer's own docs, and how many used a catapult/start key.
@@ -198,7 +199,11 @@ class VectorComparisonCounts:
 
     @property
     def total_vector_comparisons(self) -> int:
-        return self.doc_vector_comparisons + self.routed_query_memory_comparisons
+        return (
+            self.doc_vector_comparisons
+            + self.routed_query_memory_comparisons
+            + self.start_key_cache_comparisons
+        )
 
     @property
     def total_hash_dot_products(self) -> int:

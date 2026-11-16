@@ -65,6 +65,7 @@ class SimulationConfig:
     # Per-peer cache of other peers' search results, sent back as start keys.
     start_key_cache: str = "none"
     start_key_num_hash: int = 8
+    # Pairs kept per LSH bucket (catapult_buckets) or per peer (per_peer).
     start_key_bucket_capacity: int = 100
     # Final results recorded per query (closest over all peers); None = local_search_k.
     start_key_record_k: int | None = None
@@ -132,7 +133,7 @@ class SimulationConfig:
             raise ValueError("advertisement_refresh_fraction must be >= 0")
         if self.advertisement_kmeans_iters < 1:
             raise ValueError("advertisement_kmeans_iters must be >= 1")
-        if self.start_key_cache not in {"none", "catapult_buckets"}:
+        if self.start_key_cache not in {"none", "catapult_buckets", "per_peer", "per_peer_nearest"}:
             raise ValueError(f"Unsupported start_key_cache={self.start_key_cache!r}")
         if self.start_key_cache != "none" and self.local_hit_mode != "search":
             raise ValueError("start_key_cache requires local_hit_mode='search'")
@@ -383,13 +384,32 @@ class ZeroRAGNetwork:
 
         if self.config.start_key_cache == "none":
             return None
+        record_k = self.config.start_key_record_k or self.config.local_search_k
+        if self.config.start_key_cache == "per_peer":
+            from src.per_peer_start_key_cache import PerPeerStartKeyCache
+
+            return PerPeerStartKeyCache(
+                record_k=record_k,
+                max_keys=self.config.start_key_max_keys,
+                capacity=self.config.start_key_bucket_capacity,
+            )
+        if self.config.start_key_cache == "per_peer_nearest":
+            from src.per_peer_start_key_cache import NearestPerPeerStartKeyCache
+
+            return NearestPerPeerStartKeyCache(
+                doc_index_of=self.doc_lookup.index_of,
+                doc_embeddings=self.doc_lookup.embeddings,
+                record_k=record_k,
+                max_keys=self.config.start_key_max_keys,
+                capacity=self.config.start_key_bucket_capacity,
+            )
         from src.catapult_start_key_cache import CatapultStartKeyCache
 
         return CatapultStartKeyCache(
             dim=int(self.query_lookup.embeddings.shape[1]),
             doc_index_of=self.doc_lookup.index_of,
             doc_id_at=self.doc_lookup.key_at,
-            record_k=self.config.start_key_record_k or self.config.local_search_k,
+            record_k=record_k,
             max_keys=self.config.start_key_max_keys,
             num_hash=self.config.start_key_num_hash,
             bucket_capacity=self.config.start_key_bucket_capacity,
@@ -1111,6 +1131,7 @@ class ZeroRAGNetwork:
                 routed_query_memory_comparisons=(
                     comparison_counts.routed_query_memory_comparisons
                 ),
+                start_key_cache_comparisons=comparison_counts.start_key_cache_comparisons,
                 total_vector_comparisons=comparison_counts.total_vector_comparisons,
                 routed_query_memory_hash_dot_products=(
                     comparison_counts.routed_query_memory_hash_dot_products

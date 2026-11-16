@@ -43,6 +43,7 @@ class QueryLog:
     local_doc_vector_comparisons: int = 0
     neighbor_doc_vector_comparisons: int = 0
     routed_query_memory_comparisons: int = 0
+    start_key_cache_comparisons: int = 0
     total_vector_comparisons: int = 0
     # LSH hashing cost in dot products, not part of total_vector_comparisons.
     routed_query_memory_hash_dot_products: int = 0
@@ -73,7 +74,9 @@ class QueryLog:
 class MetricsTracker:
     QUERY_LOG_MODES = {"full", "window", "none"}
     # Averaged per executed query as avg_<field> (window) / overall_avg_<field>.
+    # Hashing costs, plus start-key cache comparisons (zero unless per_peer_nearest).
     HASH_FIELDS = (
+        "start_key_cache_comparisons",
         "routed_query_memory_hash_dot_products",
         "start_key_cache_hash_dot_products",
         "document_index_hash_dot_products",

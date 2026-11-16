@@ -444,6 +444,47 @@ class NetworkLocalSearchTests(unittest.TestCase):
         self.assertEqual(sorted(second), sorted(self.ranking[:2]))
         self.assertEqual(network.peers[self.HOLDER].start_key_cache.entries, [])
 
+    def test_per_peer_cache_sends_previous_results_as_start_keys(self) -> None:
+        from src.per_peer_start_key_cache import PerPeerStartKeyCache
+
+        network = self.make_network(
+            local_hit_mode="search",
+            local_search_k=3,
+            start_key_cache="per_peer",
+            start_key_record_k=2,
+            similarity_threshold=-1.0,
+        )
+        self.assertTrue(
+            all(isinstance(peer.start_key_cache, PerPeerStartKeyCache) for peer in network.peers.values())
+        )
+
+        self.run_query(network, event_index=0)
+        self.run_query(network, event_index=1)
+        first, second = network.peers[self.HOLDER].owned_doc_catalog.start_keys_seen
+        self.assertIsNone(first)
+        self.assertEqual(second, self.ranking[:2])
+        self.assertEqual(network.peers[self.HOLDER].start_key_cache.entries, [])
+
+    def test_per_peer_nearest_cache_scores_stored_docs_against_the_query(self) -> None:
+        from src.per_peer_start_key_cache import NearestPerPeerStartKeyCache
+
+        network = self.make_network(
+            local_hit_mode="search",
+            local_search_k=3,
+            start_key_cache="per_peer_nearest",
+            start_key_record_k=3,
+            start_key_max_keys=1,
+            similarity_threshold=-1.0,
+        )
+        cache = network.peers[self.ORIGIN].start_key_cache
+        self.assertIsInstance(cache, NearestPerPeerStartKeyCache)
+
+        self.run_query(network, event_index=0)
+        _, counts = self.query_peer(network, self.HOLDER, self.ranking[0])
+        # Recorded closest first, so the newest doc is ranking[0], also the closest.
+        self.assertEqual(network.peers[self.HOLDER].owned_doc_catalog.start_keys_seen[-1], self.ranking[:1])
+        self.assertEqual(counts.start_key_cache_comparisons, 3)
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -718,12 +718,14 @@ def main() -> None:
     )
     parser.add_argument(
         "--start-key-cache",
-        choices=("none", "catapult_buckets"),
+        choices=("none", "catapult_buckets", "per_peer", "per_peer_nearest"),
         default="none",
         help=(
             "Per-peer cache of other peers' search results, sent back to them as "
-            "search starting points: off ('none') or Catapult LSH buckets "
-            "('catapult_buckets', needs catapultpy and --local-hit-mode search)"
+            "search starting points: off ('none'), Catapult LSH buckets keyed by "
+            "query ('catapult_buckets', needs catapultpy), the docs most recently "
+            "returned by the queried peer ('per_peer'), or those of its returned docs "
+            "closest to the query ('per_peer_nearest'); needs --local-hit-mode search"
         ),
     )
     parser.add_argument(
@@ -736,7 +738,10 @@ def main() -> None:
         "--start-key-bucket-capacity",
         type=int,
         default=100,
-        help="(peer, doc) pairs kept per start-key cache bucket (LRU)",
+        help=(
+            "(peer, doc) pairs kept per start-key cache bucket with catapult_buckets, "
+            "or per peer with per_peer (LRU)"
+        ),
     )
     parser.add_argument(
         "--start-key-record-k",
