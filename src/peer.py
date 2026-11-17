@@ -165,10 +165,11 @@ class VectorComparisonCounts:
 
     The ``*_hash_dot_products`` counters hold LSH hashing cost, kept apart from
     the comparisons: one hash is ``num_hash`` hyperplane dot products of the
-    embedding dimension. Peers share their hyperplanes (one seed), so the query
-    is hashed once and its signature travels with it: the routed-query memory
-    and the start-key cache are each charged one hash per query, however many
-    peers look the query up. A graph with catapults hashes on every search.
+    embedding dimension. Peers are not assumed to share hyperplanes, so each
+    peer hashes with its own: the routed-query memory is charged one hash per
+    peer that looks the query up, and a graph with catapults one per search.
+    The start-key cache lives on the querier alone, so it is charged one hash
+    per query.
 
     The usage counters below are not vector work and enter no total. A graph
     search "used catapults" when a result descends from a catapult or from a
@@ -271,7 +272,7 @@ class RoutedQueryMemory(Protocol):
     Implementations decide how candidates are found (exact scan, LSH buckets,
     ...) and must count every vector comparison they perform in
     ``comparison_counts.routed_query_memory_comparisons``, and any LSH hashing
-    in ``routed_query_memory_hash_dot_products`` (once per query).
+    in ``routed_query_memory_hash_dot_products`` (on every lookup).
     """
 
     def referrals(

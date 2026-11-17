@@ -13,11 +13,12 @@ does not apply. Query embeddings are read from the shared dataset table, both
 to hash a recorded query and to score candidates.
 
 Each candidate scored counts one routed-query-memory comparison. The hash is
-counted apart, in ``routed_query_memory_hash_dot_products``, once per query:
-every peer uses the same hyperplanes, so the querier's signature can travel
-with the query. ``record`` re-hashes the query today but charges nothing,
-since it hashes a query that was already charged. Routing only uses a
-referral's peer and similarity, so ``closest_doc_id`` is left empty.
+counted apart, in ``routed_query_memory_hash_dot_products``, on every lookup:
+peers are not assumed to share hyperplanes, so a querier's signature is no use
+to another peer and each peer the query reaches hashes it itself. ``record``
+re-hashes the query today but charges nothing, since the peer records a query
+right after looking it up and can reuse that lookup's hash. Routing only uses
+a referral's peer and similarity, so ``closest_doc_id`` is left empty.
 
 Requires the ``catapultpy`` bindings (``maturin develop`` in
 ``catapult/bindings``); the import is deferred so the default linear memory
@@ -109,9 +110,7 @@ class CatapultBucketRoutedQueryMemory:
     ) -> list[Referral]:
         referrals: list[Referral] = []
         if comparison_counts is not None:
-            comparison_counts.charge_query_hash(
-                "routed_query_memory_hash_dot_products", self._num_hash
-            )
+            comparison_counts.routed_query_memory_hash_dot_products += self._num_hash
         selection = self._select(query_embedding)
         if self.bucket_traffic is not None:
             self.bucket_traffic.lookup(selection.signature)
