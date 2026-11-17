@@ -29,9 +29,7 @@ from src.peer import (
 )
 from src.referral_concentration import (
     RankedHolders,
-    ReferralTraffic,
     ReferralWalk,
-    memory_diversity,
     note_holder_coverage,
     rank_relevant_docs,
 )
@@ -238,8 +236,6 @@ class ZeroRAGNetwork:
         self._bucket_windows: dict[str, list[dict[str, object]]] = {}
         self._events_seen = 0
         self._events_at_last_window = 0
-        # Referrals each peer received, per metrics window (src/referral_concentration.py).
-        self.referral_traffic = ReferralTraffic()
         self.search_profile = {
             "enabled": config.profile_search,
             "executed_queries": 0,
@@ -502,8 +498,6 @@ class ZeroRAGNetwork:
             ),
             "inserts": block(inserts),
             "removed": block([insert - entry for insert, entry in zip(inserts, entries)]),
-            # How many distinct peers the remembered queries point at.
-            "diversity": memory_diversity(memories),
         }
 
     def _relevant_holder_peer_ids(
@@ -545,16 +539,6 @@ class ZeroRAGNetwork:
                 for doc_id in ranked
             ]
         )
-
-    def referral_concentration_stats(self) -> dict[str, object]:
-        """How unevenly referrals spread over peers, overall and per metrics window."""
-        population = len(self.active_peer_ids)
-        if self.referral_traffic.pending:
-            # The last window, full or partial; MetricsTracker.finalize flushes it too.
-            self.referral_traffic.snapshot(
-                window_index=len(self.referral_traffic.windows), population=population
-            )
-        return self.referral_traffic.summary(population=population)
 
     def bucket_usage_stats(self) -> dict[str, object] | None:
         """Bucket traffic spread per bucketed structure; None when none is in use."""
@@ -1138,7 +1122,7 @@ class ZeroRAGNetwork:
                     available_relevant_doc_ids if is_multi_relevant else (event.clicked_doc_id,)
                 ),
             )
-            walk = ReferralWalk(comparison_counts, self.referral_traffic, ranked_holders)
+            walk = ReferralWalk(comparison_counts, ranked_holders)
 
             def query_peer(peer_id: int) -> PeerResponse:
                 response = self._query_peer(
@@ -1276,11 +1260,6 @@ class ZeroRAGNetwork:
                 ),
             )
         )
-        if metrics.window_executed == 0:
-            # log_query just closed a metrics window: close the referral window with it.
-            self.referral_traffic.snapshot(
-                window_index=len(metrics.windows) - 1, population=len(self.active_peer_ids)
-            )
         connect_peer_id = None
         if self.config.selection_mode != "random_walk":
             connect_peer_id = (

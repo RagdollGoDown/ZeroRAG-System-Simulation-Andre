@@ -18,10 +18,7 @@ from src.network import EmbeddingLookup, SimulationConfig, ZeroRAGNetwork
 from src.peer import LinearRoutedQueryMemory, Peer, Referral, RoutedQuery, VectorComparisonCounts
 from src.referral_concentration import (
     RankedHolders,
-    ReferralTraffic,
     ReferralWalk,
-    concentration_summary,
-    memory_diversity,
     note_holder_coverage,
     note_response_referrals,
     rank_relevant_docs,
@@ -108,14 +105,10 @@ class ResponseReferralTests(unittest.TestCase):
 class WalkTests(unittest.TestCase):
     def test_wasted_referrals(self) -> None:
         counts = VectorComparisonCounts()
-        traffic = ReferralTraffic()
-        walk = ReferralWalk(counts, traffic)
+        walk = ReferralWalk(counts)
         walk.observe(1, [_ref(2, 0.5, "replica"), _ref(3, 0.4, "replica")])
         walk.observe(2, [_ref(1, 0.5, "replica"), _ref(3, 0.4, "routed_query")])
         self.assertEqual(counts.referrals_to_queried_peers, 1)  # peer 1, queried first
-        traffic.snapshot(window_index=0, population=4)
-        self.assertEqual(traffic.windows[0]["total"], 4)
-        self.assertEqual(traffic.windows[0]["peers_referred"], 3)
 
 
 class RelevantRankTests(unittest.TestCase):
@@ -144,39 +137,6 @@ class RelevantRankTests(unittest.TestCase):
         self.assertEqual(counts.holders_by_relevant_rank, [1, 1, 1, 0])
         self.assertEqual(counts.holders_reached_by_relevant_rank, [1, 0, 1, 0])
         self.assertEqual((counts.relevant_holders, counts.relevant_holders_reached), (2, 1))
-
-
-class ConcentrationSummaryTests(unittest.TestCase):
-    def test_even_spread(self) -> None:
-        summary = concentration_summary(np.full(10, 3), population=10)
-        self.assertAlmostEqual(summary["gini"], 0.0)
-        self.assertAlmostEqual(summary["effective_peers"], 10.0)
-        self.assertAlmostEqual(summary["top_1pct_share"], 0.1)
-
-    def test_one_peer_gets_everything_among_idle_peers(self) -> None:
-        summary = concentration_summary(np.array([50]), population=100)
-        self.assertAlmostEqual(summary["gini"], 1 - 1 / 100)
-        self.assertAlmostEqual(summary["top_share"], 1.0)
-        self.assertAlmostEqual(summary["effective_peers"], 1.0)
-        self.assertEqual(summary["peers_referred"], 1)
-
-    def test_no_referrals(self) -> None:
-        summary = concentration_summary(np.array([], dtype=np.int64), population=5)
-        self.assertIsNone(summary["gini"])
-        self.assertEqual(summary["total"], 0)
-
-
-class MemoryDiversityTests(unittest.TestCase):
-    def test_distinct_peer_share(self) -> None:
-        crowded, varied, empty = (LinearRoutedQueryMemory(max_entries=10) for _ in range(3))
-        for index in range(4):
-            crowded.record(_routed(index, peer_id=7))
-            varied.record(_routed(index, peer_id=index))
-        summary = memory_diversity([crowded, varied, empty])
-        self.assertEqual(summary["peers_with_entries"], 2)
-        self.assertEqual(summary["distinct_peers"]["max"], 4.0)
-        self.assertAlmostEqual(summary["distinct_peer_share"]["min"], 0.25)
-        self.assertAlmostEqual(summary["distinct_peer_share"]["max"], 1.0)
 
 
 class MetricsRateTests(unittest.TestCase):
@@ -259,7 +219,7 @@ class NetworkConcentrationTests(unittest.TestCase):
         self.network.add_connection(self.ORIGIN, self.RELAY)
         self.network.add_connection(self.RELAY, self.HOLDER)
 
-    def test_walk_counters_reach_the_query_log_and_manifest_windows(self) -> None:
+    def test_walk_counters_reach_the_query_log(self) -> None:
         metrics = MetricsTracker(output_dir=self.path / "metrics", window_size=2, query_log_mode="full")
         for event_index in range(3):
             self.network.process_event(
@@ -286,14 +246,6 @@ class NetworkConcentrationTests(unittest.TestCase):
         logged = json.loads((self.path / "metrics" / "query_log.jsonl").read_text().splitlines()[0])
         for name in CONCENTRATION_FIELDS:
             self.assertIn(name, logged)
-
-        stats = self.network.referral_concentration_stats()
-        self.assertGreater(stats["overall"]["total"], 0)
-        self.assertEqual(stats["overall"]["population"], 3)
-        # Asking again adds no empty window.
-        windows = len(stats["windows"])
-        self.assertEqual(len(self.network.referral_concentration_stats()["windows"]), windows)
-        self.assertIn("diversity", self.network.routed_query_memory_fill_stats())
 
 
 if __name__ == "__main__":

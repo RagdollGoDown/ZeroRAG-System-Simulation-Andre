@@ -2,11 +2,11 @@
 
 Tests whether a large routed-query memory over-focuses routing: remembered
 queries crowd out the advertisement referrals that point at document holders
-(the source this codebase tags ``"replica"``), peers that asked similar questions keep referring each other, and
-walks end with an empty frontier before reaching every peer that holds a
-relevant document.
+(the source this codebase tags ``"replica"``), peers that asked similar
+questions keep referring each other, and walks end with an empty frontier
+before reaching every peer that holds a relevant document.
 
-Three levels, all sequential-only (``epoch_parallel`` workers bypass the
+Two levels, both sequential-only (``epoch_parallel`` workers bypass the
 walk wrapper, so their walk-level counters stay 0):
 
 * per response, counted by the answering peer in ``note_response_referrals``:
@@ -17,26 +17,21 @@ walk wrapper, so their walk-level counters stay 0):
   peers already queried, how many peers holding a
   relevant document were queried, and, per relevant-doc rank (``RankedHolders``),
   how many referrals named a holder of that doc and how many of its holders
-  were queried (see ``ZeroRAGNetwork.process_event``);
-* network-wide, in ``ReferralTraffic``: how unevenly referrals spread over
-  peers per metrics window, and at the end of a run how many distinct peers
-  each routed-query memory points at (``memory_diversity``).
+  were queried (see ``ZeroRAGNetwork.process_event``).
 
-Per-response and per-walk counters live on ``VectorComparisonCounts`` and
+Both live on ``VectorComparisonCounts`` and
 reach ``QueryLog`` / ``MetricsTracker`` by name through
 ``src.metrics.CONCENTRATION_FIELDS``, like the usage counters.
 """
 
 from __future__ import annotations
 
-import math
-from collections import Counter
 from typing import TYPE_CHECKING, Callable, Iterable, Sequence
 
 import numpy as np
 
 if TYPE_CHECKING:
-    from src.peer import Referral, RoutedQuery, VectorComparisonCounts
+    from src.peer import Referral, VectorComparisonCounts
 
 ROUTED_QUERY_SOURCE = "routed_query"
 
@@ -125,16 +120,14 @@ class RankedHolders:
 class ReferralWalk:
     """The querier's view of one walk: who was queried and who got referred."""
 
-    __slots__ = ("counts", "traffic", "ranked_holders", "queried")
+    __slots__ = ("counts", "ranked_holders", "queried")
 
     def __init__(
         self,
         counts: VectorComparisonCounts,
-        traffic: ReferralTraffic | None = None,
         ranked_holders: RankedHolders | None = None,
     ) -> None:
         self.counts = counts
-        self.traffic = traffic
         self.ranked_holders = ranked_holders
         self.queried: set[int] = set()
         if ranked_holders is not None:
@@ -149,8 +142,6 @@ class ReferralWalk:
             if self.ranked_holders is not None:
                 for rank in self.ranked_holders.ranks_by_peer.get(referral.peer_id, ()):
                     self.counts.referrals_by_relevant_rank[rank] += 1
-            if self.traffic is not None:
-                self.traffic.note(referral.peer_id)
 
 
 def note_holder_coverage(
@@ -173,115 +164,3 @@ def note_holder_coverage(
         counts.holders_reached_by_relevant_rank = [
             len(rank & queried) for rank in ranked_holders.holders_by_rank
         ]
-
-
-def concentration_summary(counts: np.ndarray, population: int) -> dict[str, float | int | None]:
-    """How unevenly ``counts`` (one entry per peer that got any) spread over ``population`` peers.
-
-    Peers that got nothing count as zeros. ``gini``: 0 when every peer gets the
-    same, near 1 when one peer gets everything. ``top_1pct_share``: share going
-    to the busiest 1% of the population (at least one peer).
-    ``effective_peers``: exp of the entropy, as ``effective_buckets`` in
-    :func:`src.bucket_usage.distribution_summary`.
-    """
-    values = np.asarray(counts, dtype=np.float64)
-    total = float(values.sum())
-    population = max(int(population), int(values.size))
-    if total <= 0 or population == 0:
-        return {
-            "total": 0,
-            "peers_referred": 0,
-            "population": population,
-            "top_share": None,
-            "top_1pct_share": None,
-            "gini": None,
-            "effective_peers": None,
-        }
-    padded = np.zeros(population, dtype=np.float64)
-    padded[: values.size] = values
-    ascending = np.sort(padded)
-    ranks = np.arange(1, population + 1, dtype=np.float64)
-    gini = float((2.0 * (ranks * ascending).sum()) / (population * total) - (population + 1) / population)
-    top_count = max(1, math.ceil(population / 100))
-    shares = values[values > 0] / total
-    entropy = float(-(shares * np.log(shares)).sum())
-    return {
-        "total": int(total),
-        "peers_referred": int((values > 0).sum()),
-        "population": population,
-        "top_share": float(values.max() / total),
-        "top_1pct_share": float(ascending[-top_count:].sum() / total),
-        "gini": gini,
-        "effective_peers": float(math.exp(entropy)),
-    }
-
-
-class ReferralTraffic:
-    """Referrals each peer received network-wide, summarised per metrics window."""
-
-    __slots__ = ("_window", "_overall", "windows")
-
-    def __init__(self) -> None:
-        self._window: Counter[int] = Counter()
-        self._overall: Counter[int] = Counter()
-        self.windows: list[dict[str, object]] = []
-
-    def note(self, peer_id: int) -> None:
-        self._window[peer_id] += 1
-
-    @property
-    def pending(self) -> bool:
-        return bool(self._window)
-
-    def snapshot(self, *, window_index: int, population: int) -> None:
-        """Close the current window; ``window_index`` matches ``MetricsTracker.windows``."""
-        self.windows.append(
-            {
-                "window_index": window_index,
-                **concentration_summary(np.fromiter(self._window.values(), dtype=np.int64), population),
-            }
-        )
-        self._overall.update(self._window)
-        self._window = Counter()
-
-    def summary(self, *, population: int) -> dict[str, object]:
-        overall = self._overall + self._window
-        return {
-            "overall": concentration_summary(np.fromiter(overall.values(), dtype=np.int64), population),
-            "windows": self.windows,
-        }
-
-
-def _stat_block(values: list[float]) -> dict[str, float | None]:
-    if not values:
-        return {"mean": None, "median": None, "min": None, "max": None}
-    array = np.asarray(values, dtype=np.float64)
-    return {
-        "mean": float(array.mean()),
-        "median": float(np.median(array)),
-        "min": float(array.min()),
-        "max": float(array.max()),
-    }
-
-
-def memory_diversity(memories: Iterable[object]) -> dict[str, object]:
-    """Distinct peers each routed-query memory points at, read once at the end of a run.
-
-    ``distinct_peer_share`` is distinct peers / entries, over memories holding
-    at least one entry: 1 when every remembered query came from a different
-    peer, low when a few peers fill the memory.
-    """
-    distinct: list[float] = []
-    shares: list[float] = []
-    for memory in memories:
-        entries: list[RoutedQuery] = list(getattr(memory, "entries", []))
-        if not entries:
-            continue
-        peer_count = len({entry.original_peer_id for entry in entries})
-        distinct.append(float(peer_count))
-        shares.append(peer_count / len(entries))
-    return {
-        "peers_with_entries": len(distinct),
-        "distinct_peers": _stat_block(distinct),
-        "distinct_peer_share": _stat_block(shares),
-    }

@@ -1409,7 +1409,6 @@ def main() -> None:
     routed_query_memory_fill = network.routed_query_memory_fill_stats()
     if routed_query_memory_fill is not None:
         run_manifest["routed_query_memory_fill"] = routed_query_memory_fill
-    run_manifest["referral_concentration"] = network.referral_concentration_stats()
     bucket_usage_stats = network.bucket_usage_stats()
     if bucket_usage_stats is not None:
         run_manifest["bucket_usage"] = bucket_usage_stats
