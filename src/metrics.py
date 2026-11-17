@@ -29,10 +29,8 @@ CONCENTRATION_FIELDS = (
     "responses_top_referral_routed_query",
     "routed_query_candidates",
     "routed_query_candidate_repeats",
-    "replica_referrals_displaced",
     "responses_with_both_sources",
     "top_similarity_gap_sum",
-    "distinct_peers_referred",
     "referrals_to_queried_peers",
     "relevant_holders",
     "relevant_holders_reached",
@@ -43,14 +41,11 @@ CONCENTRATION_RATES = {
     "routed_query_referral_share": ("routed_query_referrals", "referrals_returned"),
     # Share of responses whose best referral came from the routed-query memory.
     "routed_query_top_referral_rate": ("responses_top_referral_routed_query", "referral_responses"),
-    # Replica referrals pushed out of a response's top r by memory matches.
-    "replica_referrals_displaced_per_response": ("replica_referrals_displaced", "referral_responses"),
-    # Mean (best memory - best replica) similarity, over responses with both.
+    # Mean (best memory - best advertisement) similarity, over responses with both.
+    # Advertisement referrals are the ones this codebase tags "replica".
     "avg_top_similarity_gap": ("top_similarity_gap_sum", "responses_with_both_sources"),
     # Memory matches pointing at a peer another match in the same response already named.
     "routed_query_candidate_repeat_rate": ("routed_query_candidate_repeats", "routed_query_candidates"),
-    # Distinct peers referred per referral received (1 - this = repetition).
-    "distinct_referral_rate": ("distinct_peers_referred", "referrals_returned"),
     # Referrals naming a peer the walk had already queried.
     "wasted_referral_rate": ("referrals_to_queried_peers", "referrals_returned"),
     # Peers holding a relevant doc that the walk queried.
@@ -84,14 +79,10 @@ def _rank_summary(sums: dict[str, list[int]], prefix: str) -> dict[str, list]:
     referrals, holders, reached = (
         sums[name] + [0] * (length - len(sums[name])) for name in RANK_FIELDS
     )
-    total = sum(referrals)
     return {
         f"{prefix}referrals_by_relevant_rank": referrals,
         f"{prefix}holders_by_relevant_rank": holders,
         f"{prefix}holders_reached_by_relevant_rank": reached,
-        f"{prefix}referral_share_by_relevant_rank": [
-            count / total if total else None for count in referrals
-        ],
         f"{prefix}referrals_per_holder_by_relevant_rank": [
             count / held if held else None for count, held in zip(referrals, holders)
         ],
@@ -146,10 +137,8 @@ class QueryLog:
     responses_top_referral_routed_query: int = 0
     routed_query_candidates: int = 0
     routed_query_candidate_repeats: int = 0
-    replica_referrals_displaced: int = 0
     responses_with_both_sources: int = 0
     top_similarity_gap_sum: float = 0.0
-    distinct_peers_referred: int = 0
     referrals_to_queried_peers: int = 0
     relevant_holders: int = 0
     relevant_holders_reached: int = 0

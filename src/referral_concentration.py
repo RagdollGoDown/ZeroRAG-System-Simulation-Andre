@@ -1,8 +1,8 @@
 """How concentrated routing gets: referral sources, repeats and coverage.
 
 Tests whether a large routed-query memory over-focuses routing: remembered
-queries crowd out the replica (advertisement) referrals that point at document
-holders, peers that asked similar questions keep referring each other, and
+queries crowd out the advertisement referrals that point at document holders
+(the source this codebase tags ``"replica"``), peers that asked similar questions keep referring each other, and
 walks end with an empty frontier before reaching every peer that holds a
 relevant document.
 
@@ -10,11 +10,11 @@ Three levels, all sequential-only (``epoch_parallel`` workers bypass the
 walk wrapper, so their walk-level counters stay 0):
 
 * per response, counted by the answering peer in ``note_response_referrals``:
-  where its top-``r`` referrals came from, how many replica referrals the
-  routed-query memory pushed out of the top ``r``, and how often several
-  remembered queries point at the same peer;
-* per walk, counted by ``ReferralWalk`` on the querier's side: distinct peers
-  referred, referrals to peers already queried, how many peers holding a
+  where its top-``r`` referrals came from, how the best remembered query
+  scores against the best advertisement, and how often several remembered
+  queries point at the same peer;
+* per walk, counted by ``ReferralWalk`` on the querier's side: referrals to
+  peers already queried, how many peers holding a
   relevant document were queried, and, per relevant-doc rank (``RankedHolders``),
   how many referrals named a holder of that doc and how many of its holders
   were queried (see ``ZeroRAGNetwork.process_event``);
@@ -45,17 +45,16 @@ def note_response_referrals(
     counts: VectorComparisonCounts,
     *,
     referrals: Sequence[Referral],
-    replica_only_referrals: Sequence[Referral],
+    advertisement_referrals: Sequence[Referral],
     routed_referrals: Sequence[Referral],
     exclude_peer_id: int | None,
 ) -> None:
     """Count one response's referral mix.
 
     ``referrals`` is what the peer returned (top ``r``, one per peer, over both
-    sources); ``replica_only_referrals`` is the top ``r`` it would have returned
-    from replica referrals alone; ``routed_referrals`` are the raw
-    routed-query-memory matches above the similarity threshold, one per
-    remembered query.
+    sources). ``advertisement_referrals`` are its raw advertisement matches, one
+    per neighbor; ``routed_referrals`` its raw routed-query-memory matches above
+    the similarity threshold, one per remembered query.
     """
     counts.referral_responses += 1
     counts.referrals_returned += len(referrals)
@@ -73,16 +72,14 @@ def note_response_referrals(
         {referral.peer_id for referral in candidates}
     )
 
-    if candidates:
-        returned_peer_ids = {referral.peer_id for referral in referrals}
-        counts.replica_referrals_displaced += sum(
-            1 for referral in replica_only_referrals if referral.peer_id not in returned_peer_ids
-        )
-    if candidates and replica_only_referrals:
+    advertisements = [
+        referral for referral in advertisement_referrals if referral.peer_id != exclude_peer_id
+    ]
+    if candidates and advertisements:
         counts.responses_with_both_sources += 1
         counts.top_similarity_gap_sum += max(
             referral.similarity for referral in candidates
-        ) - max(referral.similarity for referral in replica_only_referrals)
+        ) - max(referral.similarity for referral in advertisements)
 
 
 def rank_relevant_docs(
@@ -128,7 +125,7 @@ class RankedHolders:
 class ReferralWalk:
     """The querier's view of one walk: who was queried and who got referred."""
 
-    __slots__ = ("counts", "traffic", "ranked_holders", "queried", "referred")
+    __slots__ = ("counts", "traffic", "ranked_holders", "queried")
 
     def __init__(
         self,
@@ -140,7 +137,6 @@ class ReferralWalk:
         self.traffic = traffic
         self.ranked_holders = ranked_holders
         self.queried: set[int] = set()
-        self.referred: set[int] = set()
         if ranked_holders is not None:
             counts.referrals_by_relevant_rank = [0] * len(ranked_holders)
 
@@ -150,13 +146,11 @@ class ReferralWalk:
         for referral in referrals:
             if referral.peer_id in self.queried:
                 self.counts.referrals_to_queried_peers += 1
-            self.referred.add(referral.peer_id)
             if self.ranked_holders is not None:
                 for rank in self.ranked_holders.ranks_by_peer.get(referral.peer_id, ()):
                     self.counts.referrals_by_relevant_rank[rank] += 1
             if self.traffic is not None:
                 self.traffic.note(referral.peer_id)
-        self.counts.distinct_peers_referred = len(self.referred)
 
 
 def note_holder_coverage(

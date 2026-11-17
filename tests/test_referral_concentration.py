@@ -47,9 +47,13 @@ def _routed(query_index: int, peer_id: int) -> RoutedQuery:
 
 
 class ResponseReferralTests(unittest.TestCase):
-    def test_counts_sources_repeats_displacement_and_gap(self) -> None:
+    def test_counts_sources_repeats_and_gap(self) -> None:
         counts = VectorComparisonCounts()
-        replica_only = [_ref(10, 0.6, "replica"), _ref(11, 0.5, "replica")]
+        advertisements = [
+            _ref(10, 0.6, "replica"),
+            _ref(11, 0.5, "replica"),
+            _ref(99, 0.99, "replica"),  # the querier: excluded
+        ]
         routed = [
             _ref(20, 0.9, "routed_query"),
             _ref(20, 0.8, "routed_query"),  # same peer again
@@ -58,7 +62,7 @@ class ResponseReferralTests(unittest.TestCase):
         ]
         returned = [_ref(20, 0.9, "routed_query"), _ref(21, 0.7, "routed_query")]
         note_response_referrals(
-            counts, referrals=returned, replica_only_referrals=replica_only,
+            counts, referrals=returned, advertisement_referrals=advertisements,
             routed_referrals=routed, exclude_peer_id=99,
         )
         self.assertEqual(counts.referral_responses, 1)
@@ -67,22 +71,21 @@ class ResponseReferralTests(unittest.TestCase):
         self.assertEqual(counts.responses_top_referral_routed_query, 1)
         self.assertEqual(counts.routed_query_candidates, 3)
         self.assertEqual(counts.routed_query_candidate_repeats, 1)
-        self.assertEqual(counts.replica_referrals_displaced, 2)
         self.assertEqual(counts.responses_with_both_sources, 1)
         self.assertAlmostEqual(counts.top_similarity_gap_sum, 0.9 - 0.6)
 
-    def test_without_memory_matches_nothing_is_displaced(self) -> None:
+    def test_without_memory_matches_there_is_no_gap(self) -> None:
         counts = VectorComparisonCounts()
-        replica = [_ref(10, 0.6, "replica")]
+        advertisements = [_ref(10, 0.6, "replica")]
         note_response_referrals(
-            counts, referrals=replica, replica_only_referrals=replica, routed_referrals=[],
-            exclude_peer_id=None,
+            counts, referrals=advertisements, advertisement_referrals=advertisements,
+            routed_referrals=[], exclude_peer_id=None,
         )
-        self.assertEqual(counts.replica_referrals_displaced, 0)
+        self.assertEqual(counts.routed_query_candidates, 0)
         self.assertEqual(counts.routed_query_referrals, 0)
         self.assertEqual(counts.responses_with_both_sources, 0)
 
-    def test_peer_counts_displacement_when_memory_wins_the_slot(self) -> None:
+    def test_peer_counts_memory_winning_the_slot(self) -> None:
         queries = _unit_rows(np.random.default_rng(0), 1)
         memory = LinearRoutedQueryMemory(max_entries=10)
         memory.record(_routed(0, peer_id=7))
@@ -96,18 +99,19 @@ class ResponseReferralTests(unittest.TestCase):
             comparison_counts=counts,
         ).response
         self.assertEqual([referral.peer_id for referral in response.referrals], [7])
-        self.assertEqual(counts.replica_referrals_displaced, 1)
         self.assertEqual(counts.routed_query_referrals, 1)
+        self.assertEqual(counts.responses_top_referral_routed_query, 1)
+        self.assertEqual(counts.responses_with_both_sources, 1)
+        self.assertAlmostEqual(counts.top_similarity_gap_sum, 1.0 - 0.3, places=5)
 
 
 class WalkTests(unittest.TestCase):
-    def test_distinct_and_wasted_referrals(self) -> None:
+    def test_wasted_referrals(self) -> None:
         counts = VectorComparisonCounts()
         traffic = ReferralTraffic()
         walk = ReferralWalk(counts, traffic)
         walk.observe(1, [_ref(2, 0.5, "replica"), _ref(3, 0.4, "replica")])
         walk.observe(2, [_ref(1, 0.5, "replica"), _ref(3, 0.4, "routed_query")])
-        self.assertEqual(counts.distinct_peers_referred, 3)
         self.assertEqual(counts.referrals_to_queried_peers, 1)  # peer 1, queried first
         traffic.snapshot(window_index=0, population=4)
         self.assertEqual(traffic.windows[0]["total"], 4)
@@ -185,14 +189,13 @@ class MetricsRateTests(unittest.TestCase):
                         event_index=index, query_id=0, querier_peer_id=1, clicked_doc_id="d",
                         cycles_used=3, result="-", termination_reason=reason,
                         referral_responses=3, referrals_returned=10, routed_query_referrals=6,
-                        replica_referrals_displaced=3, relevant_holders=2,
+                        relevant_holders=2,
                         relevant_holders_reached=1,
                     )
                 )
             payload = metrics.finalize()
         window = payload["windows"][0]
         self.assertAlmostEqual(window["routed_query_referral_share"], 0.6)
-        self.assertAlmostEqual(window["replica_referrals_displaced_per_response"], 1.0)
         self.assertAlmostEqual(window["relevant_holder_coverage"], 0.5)
         self.assertAlmostEqual(window["exhausted_rate"], 0.5)
         self.assertIsNone(window["avg_top_similarity_gap"])  # no response had both
@@ -221,7 +224,6 @@ class RankMetricsTests(unittest.TestCase):
         window = payload["windows"][0]
         self.assertEqual(window["referrals_by_relevant_rank"], [6, 2, 1])
         self.assertEqual(window["holders_by_relevant_rank"], [4, 2, 0])
-        self.assertEqual(window["referral_share_by_relevant_rank"], [6 / 9, 2 / 9, 1 / 9])
         self.assertEqual(window["referrals_per_holder_by_relevant_rank"], [1.5, 1.0, None])
         self.assertEqual(window["holder_coverage_by_relevant_rank"], [0.75, 0.5, None])
         self.assertEqual(payload["overall_referrals_by_relevant_rank"], [6, 2, 1])
@@ -277,7 +279,6 @@ class NetworkConcentrationTests(unittest.TestCase):
         self.assertEqual(first.relevant_holders, 1)
         self.assertEqual(first.relevant_holders_reached, 1)
         self.assertGreaterEqual(first.referral_responses, 2)
-        self.assertGreaterEqual(first.distinct_peers_referred, 2)
         # Single target: one rank, held by the holder, who the relay referred.
         self.assertEqual(first.holders_by_relevant_rank, [1])
         self.assertEqual(first.holders_reached_by_relevant_rank, [1])
