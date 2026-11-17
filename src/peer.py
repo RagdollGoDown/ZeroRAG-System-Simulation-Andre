@@ -6,6 +6,8 @@ from typing import TYPE_CHECKING, Callable, Collection, Protocol, Sequence
 
 import numpy as np
 
+from src.referral_concentration import note_response_referrals
+
 if TYPE_CHECKING:
     from src.advertisements import AdvertisementSet
 
@@ -193,6 +195,26 @@ class VectorComparisonCounts:
     start_key_hits: int = 0
     start_keys_sent: int = 0
     start_keys_in_results: int = 0
+    # Referral concentration (see src/referral_concentration.py), not vector work.
+    # Per response: responses that ranked referrals, referrals returned, those
+    # from the routed-query memory, responses whose top referral came from it,
+    # raw memory matches and repeats of a peer among them, replica referrals
+    # pushed out of the top r, and the best-memory minus best-replica similarity.
+    referral_responses: int = 0
+    referrals_returned: int = 0
+    routed_query_referrals: int = 0
+    responses_top_referral_routed_query: int = 0
+    routed_query_candidates: int = 0
+    routed_query_candidate_repeats: int = 0
+    replica_referrals_displaced: int = 0
+    responses_with_both_sources: int = 0
+    top_similarity_gap_sum: float = 0.0
+    # Per walk: distinct peers referred, referrals to peers already queried, and
+    # peers holding a relevant doc (active, not the querier) and how many were queried.
+    distinct_peers_referred: int = 0
+    referrals_to_queried_peers: int = 0
+    relevant_holders: int = 0
+    relevant_holders_reached: int = 0
 
     @property
     def doc_vector_comparisons(self) -> int:
@@ -616,6 +638,21 @@ class Peer:
             limit=referral_limit,
             exclude_peer_id=original_peer_id,
         )
+        if comparison_counts is not None:
+            replica_only_referrals = (
+                self._merge_referrals(
+                    replica_referrals, limit=referral_limit, exclude_peer_id=original_peer_id
+                )
+                if routed_referrals
+                else referrals
+            )
+            note_response_referrals(
+                comparison_counts,
+                referrals=referrals,
+                replica_only_referrals=replica_only_referrals,
+                routed_referrals=routed_referrals,
+                exclude_peer_id=original_peer_id,
+            )
         suggested_peer_id = referrals[0].peer_id if referrals else None
         routed_query = None
         if use_routed_query_memory:

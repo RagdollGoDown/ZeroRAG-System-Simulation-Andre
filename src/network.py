@@ -10,7 +10,7 @@ from typing import Iterable
 import numpy as np
 
 from src.dataset import QueryEvent
-from src.metrics import USAGE_FIELDS, MetricsTracker, QueryLog
+from src.metrics import CONCENTRATION_FIELDS, USAGE_FIELDS, MetricsTracker, QueryLog
 from src.peer import (
     DocumentCatalog,
     DocumentIndex,
@@ -20,6 +20,12 @@ from src.peer import (
     RoutedQueryMemory,
     StartKeyCache,
     VectorComparisonCounts,
+)
+from src.referral_concentration import (
+    ReferralTraffic,
+    ReferralWalk,
+    memory_diversity,
+    note_holder_coverage,
 )
 from src.routing import (
     SearchResult,
@@ -224,6 +230,8 @@ class ZeroRAGNetwork:
         self._bucket_windows: dict[str, list[dict[str, object]]] = {}
         self._events_seen = 0
         self._events_at_last_window = 0
+        # Referrals each peer received, per metrics window (src/referral_concentration.py).
+        self.referral_traffic = ReferralTraffic()
         self.search_profile = {
             "enabled": config.profile_search,
             "executed_queries": 0,
@@ -486,7 +494,30 @@ class ZeroRAGNetwork:
             ),
             "inserts": block(inserts),
             "removed": block([insert - entry for insert, entry in zip(inserts, entries)]),
+            # How many distinct peers the remembered queries point at.
+            "diversity": memory_diversity(memories),
         }
+
+    def _relevant_holder_peer_ids(
+        self, querier_peer_id: int, relevant_doc_ids: Iterable[str]
+    ) -> set[int]:
+        """Active peers other than the querier that hold one of ``relevant_doc_ids``."""
+        return {
+            owner
+            for doc_id in relevant_doc_ids
+            for owner in self.doc_owners.get(doc_id, ())
+            if owner != querier_peer_id and owner in self.active_peer_ids
+        }
+
+    def referral_concentration_stats(self) -> dict[str, object]:
+        """How unevenly referrals spread over peers, overall and per metrics window."""
+        population = len(self.active_peer_ids)
+        if self.referral_traffic.pending:
+            # The last window, full or partial; MetricsTracker.finalize flushes it too.
+            self.referral_traffic.snapshot(
+                window_index=len(self.referral_traffic.windows), population=population
+            )
+        return self.referral_traffic.summary(population=population)
 
     def bucket_usage_stats(self) -> dict[str, object] | None:
         """Bucket traffic spread per bucketed structure; None when none is in use."""
@@ -1061,15 +1092,21 @@ class ZeroRAGNetwork:
         else:
             query_index = self.query_lookup.index_of(event.query_text)
             query_embedding = self.query_lookup.get_by_index(query_index)
-            query_peer = lambda peer_id: self._query_peer(
-                peer_id,
-                query_embedding=query_embedding,
-                query_index=query_index,
-                target_doc_id=event.clicked_doc_id,
-                original_peer_id=event.user_id,
-                comparison_counts=comparison_counts,
-                relevant_doc_ids=available_relevant_doc_ids if is_multi_relevant else None,
-            )
+            walk = ReferralWalk(comparison_counts, self.referral_traffic)
+
+            def query_peer(peer_id: int) -> PeerResponse:
+                response = self._query_peer(
+                    peer_id,
+                    query_embedding=query_embedding,
+                    query_index=query_index,
+                    target_doc_id=event.clicked_doc_id,
+                    original_peer_id=event.user_id,
+                    comparison_counts=comparison_counts,
+                    relevant_doc_ids=available_relevant_doc_ids if is_multi_relevant else None,
+                )
+                walk.observe(peer_id, response.referrals)
+                return response
+
             if is_multi_relevant and self.config.search_mode == "fanout":
                 search_result = run_fanout_multi_relevant_search(
                     querier_peer_id=event.user_id,
@@ -1112,6 +1149,15 @@ class ZeroRAGNetwork:
                 self.search_profile["max_search_seconds"],
                 elapsed,
             )
+        # Before the found doc is stored below, which would make the querier a holder.
+        note_holder_coverage(
+            comparison_counts,
+            holder_peer_ids=self._relevant_holder_peer_ids(
+                event.user_id,
+                available_relevant_doc_ids if is_multi_relevant else (event.clicked_doc_id,),
+            ),
+            queried_peer_ids=search_result.queried_peer_ids,
+        )
         graph_update_comparisons = 0
         if not is_multi_relevant and search_result.result_symbol == "+":
             # Successful retrieval is the only path by which a queried doc spreads.
@@ -1153,6 +1199,7 @@ class ZeroRAGNetwork:
                 total_hash_dot_products=comparison_counts.total_hash_dot_products,
                 graph_update_comparisons=graph_update_comparisons,
                 **{name: getattr(comparison_counts, name) for name in USAGE_FIELDS},
+                **{name: getattr(comparison_counts, name) for name in CONCENTRATION_FIELDS},
                 relevant_doc_count=len(relevant_doc_ids) if is_multi_relevant else 0,
                 available_relevant_doc_count=(
                     len(available_relevant_doc_ids) if is_multi_relevant else 0
@@ -1181,6 +1228,11 @@ class ZeroRAGNetwork:
                 ),
             )
         )
+        if metrics.window_executed == 0:
+            # log_query just closed a metrics window: close the referral window with it.
+            self.referral_traffic.snapshot(
+                window_index=len(metrics.windows) - 1, population=len(self.active_peer_ids)
+            )
         connect_peer_id = None
         if self.config.selection_mode != "random_walk":
             connect_peer_id = (
