@@ -10,7 +10,13 @@ from typing import Iterable
 import numpy as np
 
 from src.dataset import QueryEvent
-from src.metrics import CONCENTRATION_FIELDS, USAGE_FIELDS, MetricsTracker, QueryLog
+from src.metrics import (
+    CONCENTRATION_FIELDS,
+    RANK_FIELDS,
+    USAGE_FIELDS,
+    MetricsTracker,
+    QueryLog,
+)
 from src.peer import (
     DocumentCatalog,
     DocumentIndex,
@@ -22,10 +28,12 @@ from src.peer import (
     VectorComparisonCounts,
 )
 from src.referral_concentration import (
+    RankedHolders,
     ReferralTraffic,
     ReferralWalk,
     memory_diversity,
     note_holder_coverage,
+    rank_relevant_docs,
 )
 from src.routing import (
     SearchResult,
@@ -508,6 +516,35 @@ class ZeroRAGNetwork:
             for owner in self.doc_owners.get(doc_id, ())
             if owner != querier_peer_id and owner in self.active_peer_ids
         }
+
+    def _ranked_relevant_holders(
+        self,
+        event: QueryEvent,
+        query_embedding: np.ndarray,
+        *,
+        relevant_doc_ids: Iterable[str],
+        searchable_doc_ids: Iterable[str],
+    ) -> RankedHolders:
+        """Holders of each relevant doc, most similar doc first.
+
+        Every relevant doc gets a rank so ranks mean the same across queries; only
+        the docs this walk looks for (``searchable_doc_ids``) get holders, the
+        rest count as held by nobody.
+        """
+        ranked = rank_relevant_docs(
+            query_embedding,
+            [doc_id for doc_id in relevant_doc_ids if doc_id in self.doc_lookup],
+            self.doc_lookup.get,
+        )
+        searchable = set(searchable_doc_ids)
+        return RankedHolders(
+            [
+                self._relevant_holder_peer_ids(event.user_id, (doc_id,))
+                if doc_id in searchable
+                else ()
+                for doc_id in ranked
+            ]
+        )
 
     def referral_concentration_stats(self) -> dict[str, object]:
         """How unevenly referrals spread over peers, overall and per metrics window."""
@@ -1083,6 +1120,7 @@ class ZeroRAGNetwork:
 
         comparison_counts = VectorComparisonCounts()
         search_started_at = time.perf_counter() if self.config.profile_search else 0.0
+        ranked_holders = None
         if self.config.selection_mode == "random_walk":
             search_result = self._run_random_user_probe(
                 querier_peer_id=event.user_id,
@@ -1092,7 +1130,15 @@ class ZeroRAGNetwork:
         else:
             query_index = self.query_lookup.index_of(event.query_text)
             query_embedding = self.query_lookup.get_by_index(query_index)
-            walk = ReferralWalk(comparison_counts, self.referral_traffic)
+            ranked_holders = self._ranked_relevant_holders(
+                event,
+                query_embedding,
+                relevant_doc_ids=relevant_doc_ids if is_multi_relevant else (event.clicked_doc_id,),
+                searchable_doc_ids=(
+                    available_relevant_doc_ids if is_multi_relevant else (event.clicked_doc_id,)
+                ),
+            )
+            walk = ReferralWalk(comparison_counts, self.referral_traffic, ranked_holders)
 
             def query_peer(peer_id: int) -> PeerResponse:
                 response = self._query_peer(
@@ -1157,6 +1203,7 @@ class ZeroRAGNetwork:
                 available_relevant_doc_ids if is_multi_relevant else (event.clicked_doc_id,),
             ),
             queried_peer_ids=search_result.queried_peer_ids,
+            ranked_holders=ranked_holders,
         )
         graph_update_comparisons = 0
         if not is_multi_relevant and search_result.result_symbol == "+":
@@ -1200,6 +1247,7 @@ class ZeroRAGNetwork:
                 graph_update_comparisons=graph_update_comparisons,
                 **{name: getattr(comparison_counts, name) for name in USAGE_FIELDS},
                 **{name: getattr(comparison_counts, name) for name in CONCENTRATION_FIELDS},
+                **{name: list(getattr(comparison_counts, name)) for name in RANK_FIELDS},
                 relevant_doc_count=len(relevant_doc_ids) if is_multi_relevant else 0,
                 available_relevant_doc_count=(
                     len(available_relevant_doc_ids) if is_multi_relevant else 0

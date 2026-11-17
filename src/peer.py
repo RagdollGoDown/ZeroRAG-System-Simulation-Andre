@@ -215,6 +215,11 @@ class VectorComparisonCounts:
     referrals_to_queried_peers: int = 0
     relevant_holders: int = 0
     relevant_holders_reached: int = 0
+    # Per relevant-doc rank (0 = most similar to the query): referrals received
+    # naming a holder of that doc, its holders, and how many were queried.
+    referrals_by_relevant_rank: list[int] = field(default_factory=list)
+    holders_by_relevant_rank: list[int] = field(default_factory=list)
+    holders_reached_by_relevant_rank: list[int] = field(default_factory=list)
 
     @property
     def doc_vector_comparisons(self) -> int:

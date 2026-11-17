@@ -17,11 +17,14 @@ from src.metrics import CONCENTRATION_FIELDS, MetricsTracker, QueryLog
 from src.network import EmbeddingLookup, SimulationConfig, ZeroRAGNetwork
 from src.peer import LinearRoutedQueryMemory, Peer, Referral, RoutedQuery, VectorComparisonCounts
 from src.referral_concentration import (
+    RankedHolders,
     ReferralTraffic,
     ReferralWalk,
     concentration_summary,
     memory_diversity,
+    note_holder_coverage,
     note_response_referrals,
+    rank_relevant_docs,
 )
 
 DIM = 16
@@ -111,6 +114,34 @@ class WalkTests(unittest.TestCase):
         self.assertEqual(traffic.windows[0]["peers_referred"], 3)
 
 
+class RelevantRankTests(unittest.TestCase):
+    def test_docs_ranked_by_similarity_to_the_query(self) -> None:
+        query = np.array([1.0, 0.0])
+        embeddings = {
+            "far": np.array([0.0, 1.0]),
+            "near": np.array([2.0, 0.1]),  # unnormalised: ranked by cosine, not dot
+            "mid": np.array([1.0, 1.0]),
+        }
+        self.assertEqual(
+            rank_relevant_docs(query, embeddings, embeddings.__getitem__), ["near", "mid", "far"]
+        )
+
+    def test_referrals_and_coverage_counted_per_rank(self) -> None:
+        # Peer 5 holds the rank-0 and rank-2 docs, peer 6 the rank-1 doc, nobody rank 3.
+        holders = RankedHolders([{5}, {6}, {5}, ()])
+        counts = VectorComparisonCounts()
+        walk = ReferralWalk(counts, ranked_holders=holders)
+        walk.observe(1, [_ref(5, 0.9, "replica"), _ref(7, 0.5, "replica")])
+        walk.observe(5, [_ref(5, 0.9, "routed_query"), _ref(6, 0.4, "replica")])
+        self.assertEqual(counts.referrals_by_relevant_rank, [2, 1, 2, 0])
+        note_holder_coverage(
+            counts, holder_peer_ids={5, 6}, queried_peer_ids=[1, 5], ranked_holders=holders
+        )
+        self.assertEqual(counts.holders_by_relevant_rank, [1, 1, 1, 0])
+        self.assertEqual(counts.holders_reached_by_relevant_rank, [1, 0, 1, 0])
+        self.assertEqual((counts.relevant_holders, counts.relevant_holders_reached), (2, 1))
+
+
 class ConcentrationSummaryTests(unittest.TestCase):
     def test_even_spread(self) -> None:
         summary = concentration_summary(np.full(10, 3), population=10)
@@ -166,8 +197,34 @@ class MetricsRateTests(unittest.TestCase):
         self.assertAlmostEqual(window["exhausted_rate"], 0.5)
         self.assertIsNone(window["avg_top_similarity_gap"])  # no response had both
         self.assertEqual(payload["termination_by_reason"], {"cap": 1, "exhausted": 1})
+        self.assertEqual(payload["overall_referrals_by_relevant_rank"], [])
         self.assertAlmostEqual(payload["overall_routed_query_referral_share"], 0.6)
         self.assertAlmostEqual(payload["overall_exhausted_rate"], 0.5)
+
+
+class RankMetricsTests(unittest.TestCase):
+    def test_rank_lists_of_different_lengths_sum_by_position(self) -> None:
+        with tempfile.TemporaryDirectory() as directory:
+            metrics = MetricsTracker(output_dir=directory, window_size=2, query_log_mode="none")
+            for index, (referrals, holders, reached) in enumerate(
+                (([4, 1], [2, 1], [1, 0]), ([2, 1, 1], [2, 1, 0], [2, 1, 0]))
+            ):
+                metrics.log_query(
+                    QueryLog(
+                        event_index=index, query_id=0, querier_peer_id=1, clicked_doc_id="d",
+                        cycles_used=1, result="-", termination_reason="cap",
+                        referrals_by_relevant_rank=referrals,
+                        holders_by_relevant_rank=holders, holders_reached_by_relevant_rank=reached,
+                    )
+                )
+            payload = metrics.finalize()
+        window = payload["windows"][0]
+        self.assertEqual(window["referrals_by_relevant_rank"], [6, 2, 1])
+        self.assertEqual(window["holders_by_relevant_rank"], [4, 2, 0])
+        self.assertEqual(window["referral_share_by_relevant_rank"], [6 / 9, 2 / 9, 1 / 9])
+        self.assertEqual(window["referrals_per_holder_by_relevant_rank"], [1.5, 1.0, None])
+        self.assertEqual(window["holder_coverage_by_relevant_rank"], [0.75, 0.5, None])
+        self.assertEqual(payload["overall_referrals_by_relevant_rank"], [6, 2, 1])
 
 
 class NetworkConcentrationTests(unittest.TestCase):
@@ -221,6 +278,10 @@ class NetworkConcentrationTests(unittest.TestCase):
         self.assertEqual(first.relevant_holders_reached, 1)
         self.assertGreaterEqual(first.referral_responses, 2)
         self.assertGreaterEqual(first.distinct_peers_referred, 2)
+        # Single target: one rank, held by the holder, who the relay referred.
+        self.assertEqual(first.holders_by_relevant_rank, [1])
+        self.assertEqual(first.holders_reached_by_relevant_rank, [1])
+        self.assertGreaterEqual(first.referrals_by_relevant_rank[0], 1)
         logged = json.loads((self.path / "metrics" / "query_log.jsonl").read_text().splitlines()[0])
         for name in CONCENTRATION_FIELDS:
             self.assertIn(name, logged)
