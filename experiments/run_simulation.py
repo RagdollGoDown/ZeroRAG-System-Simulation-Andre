@@ -674,12 +674,6 @@ def main() -> None:
         help="Routed queries kept per bucket (LRU) for catapult_buckets",
     )
     parser.add_argument(
-        "--catapult-lsh-seed",
-        type=int,
-        default=42,
-        help="Seed for the catapult_buckets LSH hyperplanes",
-    )
-    parser.add_argument(
         "--document-index",
         choices=("linear", "vamana", "vamana_catapults"),
         default="linear",
@@ -1162,7 +1156,6 @@ def main() -> None:
         routed_query_memory=args.routed_query_memory,
         catapult_num_hash=args.catapult_num_hash,
         catapult_bucket_capacity=args.catapult_bucket_capacity,
-        catapult_lsh_seed=args.catapult_lsh_seed,
         document_index=args.document_index,
         search_budget=args.search_budget,
         local_hit_mode=args.local_hit_mode,
@@ -1365,7 +1358,6 @@ def main() -> None:
             "routed_query_memory": config.routed_query_memory,
             "catapult_num_hash": config.catapult_num_hash,
             "catapult_bucket_capacity": config.catapult_bucket_capacity,
-            "catapult_lsh_seed": config.catapult_lsh_seed,
             "document_index": config.document_index,
             "search_budget": config.search_budget,
             "local_hit_mode": config.local_hit_mode,

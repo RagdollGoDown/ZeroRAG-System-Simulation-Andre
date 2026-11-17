@@ -54,7 +54,6 @@ class SimulationConfig:
     routed_query_memory: str = "linear"
     catapult_num_hash: int = 8
     catapult_bucket_capacity: int = 40
-    catapult_lsh_seed: int = 42
     document_index: str = "linear"
     # Beam width of graph document-index searches; top-k searches use at least k.
     graph_beam_width: int = 8
@@ -201,6 +200,8 @@ class EmbeddingLookup:
 
 class ZeroRAGNetwork:
     PROGRESS_LOG_INTERVAL = 5_000
+    _ROUTED_QUERY_MEMORY_LSH_STREAM = 0
+    _START_KEY_CACHE_LSH_STREAM = 1
 
     def __init__(
         self,
@@ -237,9 +238,9 @@ class ZeroRAGNetwork:
                 max_neighbors=config.max_neighbors,
                 max_routed_queries=config.max_routed_queries,
                 max_owned_docs=config.max_owned_docs,
-                routed_query_memory=self._new_routed_query_memory(),
+                routed_query_memory=self._new_routed_query_memory(peer_id),
                 owned_doc_catalog=self._new_document_index(),
-                start_key_cache=self._new_start_key_cache(),
+                start_key_cache=self._new_start_key_cache(peer_id),
                 advertisements=self._new_advertisements(peer_id),
             )
             if (
@@ -346,7 +347,14 @@ class ZeroRAGNetwork:
             return
         self.incoming_connections[target_peer_id].add(source_peer_id)
 
-    def _new_routed_query_memory(self) -> RoutedQueryMemory | None:
+    def _lsh_seed(self, peer_id: int, stream_id: int) -> int:
+        seed_sequence = np.random.SeedSequence(
+            self.config.random_seed,
+            spawn_key=(stream_id, peer_id),
+        )
+        return int(seed_sequence.generate_state(1, dtype=np.uint32)[0])
+
+    def _new_routed_query_memory(self, peer_id: int) -> RoutedQueryMemory | None:
         """Build a peer's routed-query memory; ``None`` selects Peer's linear default."""
 
         if self.config.routed_query_memory != "catapult_buckets":
@@ -358,7 +366,7 @@ class ZeroRAGNetwork:
             resolve_query_embedding=self.query_lookup.get_by_index,
             num_hash=self.config.catapult_num_hash,
             bucket_capacity=self.config.catapult_bucket_capacity,
-            seed=self.config.catapult_lsh_seed,
+            seed=self._lsh_seed(peer_id, self._ROUTED_QUERY_MEMORY_LSH_STREAM),
             bucket_traffic=self._new_bucket_traffic(
                 "routed_query_memory", 2**self.config.catapult_num_hash
             ),
@@ -379,7 +387,7 @@ class ZeroRAGNetwork:
             index.bucket_traffic = self._new_bucket_traffic("local_catapults", 2**index.num_hash)
         return index
 
-    def _new_start_key_cache(self) -> StartKeyCache | None:
+    def _new_start_key_cache(self, peer_id: int) -> StartKeyCache | None:
         """Build a peer's start-key cache; ``None`` sends no start keys."""
 
         if self.config.start_key_cache == "none":
@@ -413,7 +421,7 @@ class ZeroRAGNetwork:
             max_keys=self.config.start_key_max_keys,
             num_hash=self.config.start_key_num_hash,
             bucket_capacity=self.config.start_key_bucket_capacity,
-            seed=self.config.catapult_lsh_seed,
+            seed=self._lsh_seed(peer_id, self._START_KEY_CACHE_LSH_STREAM),
             bucket_traffic=self._new_bucket_traffic(
                 "start_key_cache", 2**self.config.start_key_num_hash
             ),
@@ -579,9 +587,9 @@ class ZeroRAGNetwork:
                 max_neighbors=self.config.max_neighbors,
                 max_routed_queries=self.config.max_routed_queries,
                 max_owned_docs=self.config.max_owned_docs,
-                routed_query_memory=self._new_routed_query_memory(),
+                routed_query_memory=self._new_routed_query_memory(peer_id),
                 owned_doc_catalog=self._new_document_index(),
-                start_key_cache=self._new_start_key_cache(),
+                start_key_cache=self._new_start_key_cache(peer_id),
                 advertisements=self._new_advertisements(peer_id),
             )
             self.peers[peer_id] = peer

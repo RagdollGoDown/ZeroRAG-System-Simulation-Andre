@@ -190,6 +190,42 @@ class NetworkBucketUsageTests(unittest.TestCase):
         network.add_connection(self.ORIGIN, self.HOLDER)
         return network
 
+    def test_lsh_seeds_are_stable_per_peer_and_structure_without_advancing_rng(self) -> None:
+        network = self.network(
+            random_seed=7,
+            routed_query_memory="catapult_buckets",
+            start_key_cache="catapult_buckets",
+            local_hit_mode="search",
+        )
+        baseline = self.network(random_seed=7)
+        self.assertEqual(
+            network.rng.bit_generator.state,
+            baseline.rng.bit_generator.state,
+        )
+
+        rng_state = network.rng.bit_generator.state
+
+        memory_seed = network._lsh_seed(
+            self.ORIGIN, network._ROUTED_QUERY_MEMORY_LSH_STREAM
+        )
+
+        self.assertEqual(
+            memory_seed,
+            network._lsh_seed(self.ORIGIN, network._ROUTED_QUERY_MEMORY_LSH_STREAM),
+        )
+        self.assertNotEqual(
+            memory_seed,
+            network._lsh_seed(self.HOLDER, network._ROUTED_QUERY_MEMORY_LSH_STREAM),
+        )
+        self.assertNotEqual(
+            memory_seed,
+            network._lsh_seed(self.ORIGIN, network._START_KEY_CACHE_LSH_STREAM),
+        )
+        self.assertEqual(rng_state, network.rng.bit_generator.state)
+
+        network.add_peer(max(self.ORIGIN, self.HOLDER) + 1)
+        self.assertEqual(rng_state, network.rng.bit_generator.state)
+
     def run_events(self, network: ZeroRAGNetwork, count: int) -> None:
         metrics = MetricsTracker(output_dir=self.path / "metrics", window_size=10, query_log_mode="none")
         for event_index in range(count):
