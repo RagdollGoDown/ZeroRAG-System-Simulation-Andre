@@ -95,3 +95,8 @@ DEFAULT_SCENARIO = "empty_start_chronological"
 # TripClick peers get a precomputed inventory (precompute_tripclick.py), so
 # only seeded scenarios apply; the trace order is synthetic like PubMedQA's.
 TRIPCLICK_SUPPORTED_SCENARIOS: frozenset[str] = SEEDED_SCENARIOS
+
+
+# Uniform-random peers also get a precomputed inventory (precompute_uniform.py)
+# and a synthetic trace order, so the same seeded scenarios apply.
+UNIFORM_SUPPORTED_SCENARIOS: frozenset[str] = SEEDED_SCENARIOS
