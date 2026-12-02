@@ -19,7 +19,7 @@ Pipeline:
      its own queries plus ``d`` topical distractors drawn from ranks
      [distractor_rank_start, distractor_rank_end] of its own queries' ground
      truth (outside the relevant top-k, so never relevant to that query).
-     With ``--inventory-mode sampled`` a peer instead owns ``--docs-per-peer``
+     With ``--inventory-mode sampled`` a peer instead owns ``--distractors-per-peer``
      docs drawn uniformly from the top-``gt_k`` of its own queries, top-1 not
      forced in.
   5. Write events / searchable / inventory / relevant-docs / embedding
@@ -379,8 +379,8 @@ def precompute(args: argparse.Namespace) -> dict[str, Any]:
             args.relevant_k < args.distractor_rank_start <= args.distractor_rank_end <= args.gt_k
         ):
             raise SystemExit("distractor ranks must satisfy relevant_k < start <= end <= gt_k")
-    elif args.docs_per_peer < 1:
-        raise SystemExit("--docs-per-peer must be >= 1")
+    elif args.inventory_mode == "sampled" and args.distractors_per_peer < args.relevant_k:
+        raise SystemExit("--distractors-per-peer must be >= k")
 
     # ---- queries -----------------------------------------------------------
     query_source = args.query_source
@@ -467,7 +467,7 @@ def precompute(args: argparse.Namespace) -> dict[str, Any]:
             source_rows=source_rows,
             gt_ids=gt_ids,
             peer_count=args.num_peers,
-            docs_per_peer=args.docs_per_peer,
+            docs_per_peer=args.distractors_per_peer,
             relevant_k=args.relevant_k,
             rng=rng,
         )
@@ -654,7 +654,7 @@ def precompute(args: argparse.Namespace) -> dict[str, Any]:
                     "distractor_rank_end": args.distractor_rank_end,
                 }
                 if args.inventory_mode == "targets"
-                else {"docs_per_peer": args.docs_per_peer}
+                else {"distractors_per_peer": args.distractors_per_peer}
             ),
             "seed": args.seed,
         },
@@ -721,10 +721,11 @@ def build_parser() -> argparse.ArgumentParser:
         choices=("targets", "sampled"),
         default="targets",
         help="targets: own top-1s + distractors from the distractor rank range; "
-        "sampled: --docs-per-peer docs drawn uniformly from the top-gt_k of own queries",
+        "sampled: --distractors-per-peer docs drawn uniformly from the top-gt_k of own queries",
     )
-    parser.add_argument("--docs-per-peer", type=int, default=500, help="inventory size in sampled mode")
-    parser.add_argument("--distractors-per-peer", type=int, default=500)
+    parser.add_argument("--distractors-per-peer", type=int, default=500, 
+                        help="extra docs per peer outside the top-1 of its own queries" \
+                        "or inventory size in sampled mode")
     parser.add_argument("--distractor-rank-start", type=int, default=11)
     parser.add_argument("--distractor-rank-end", type=int, default=100)
     parser.add_argument("--seed", type=int, default=42)
