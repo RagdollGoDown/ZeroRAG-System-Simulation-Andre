@@ -323,6 +323,7 @@ def build_inventories_sampled(
     gt_ids: np.ndarray,
     peer_count: int,
     docs_per_peer: int,
+    relevant_k: int,
     rng: np.random.Generator,
 ) -> tuple[dict[int, set[int]], dict[int, list[int]], dict[str, Any]]:
     """Each peer holds ``docs_per_peer`` docs drawn uniformly, without replacement,
@@ -331,12 +332,15 @@ def build_inventories_sampled(
     The own top-1 is not forced in. Returned in the same shape as
     ``build_inventories``: "targets" are the sampled docs that happen to be the
     top-1 of one of the peer's queries, "distractors" are the rest.
+    The summary reports, averaged over peers, the fraction of the peer's own
+    top-1 docs and of its own top-``relevant_k`` docs that it ended up holding.
     """
 
     targets_by_peer: dict[int, set[int]] = {}
     distractors_by_peer: dict[int, list[int]] = {}
     shortfalls = 0
     own_top1_held: list[float] = []
+    own_topk_held: list[float] = []
     for peer, rows in _rows_by_peer(user_ids, source_rows, peer_count):
         pool = np.unique(gt_ids[rows].ravel())
         if len(pool) < docs_per_peer:
@@ -347,9 +351,12 @@ def build_inventories_sampled(
         targets_by_peer[peer] = held & own_top1
         distractors_by_peer[peer] = sorted(held - own_top1)
         own_top1_held.append(len(targets_by_peer[peer]) / len(own_top1) if own_top1 else 0.0)
+        own_topk = {int(doc) for doc in gt_ids[rows, :relevant_k].ravel().tolist()}
+        own_topk_held.append(len(held & own_topk) / len(own_topk) if own_topk else 0.0)
     docs_by_peer = {p: [*targets_by_peer[p], *distractors_by_peer[p]] for p in targets_by_peer}
     summary = _count_summary("doc", docs_by_peer, shortfalls)
     summary["avg_own_top1_held_fraction"] = float(np.mean(own_top1_held)) if own_top1_held else 0.0
+    summary["avg_own_topk_held_fraction"] = float(np.mean(own_topk_held)) if own_topk_held else 0.0
     return targets_by_peer, distractors_by_peer, summary
 
 
@@ -461,6 +468,7 @@ def precompute(args: argparse.Namespace) -> dict[str, Any]:
             gt_ids=gt_ids,
             peer_count=args.num_peers,
             docs_per_peer=args.docs_per_peer,
+            relevant_k=args.relevant_k,
             rng=rng,
         )
 
@@ -484,11 +492,21 @@ def precompute(args: argparse.Namespace) -> dict[str, Any]:
         dtype=bool,
         count=event_count,
     )
+    # Same check over each event's whole relevant set (top-relevant_k), as the
+    # multi_relevant simulator scores it, but excluding the querier, whose own
+    # copies a search never counts.
+    retrievable_relevant = np.empty(event_count, dtype=np.float64)
+    for qid, (user, row) in enumerate(zip(user_ids.tolist(), source_rows.tolist())):
+        relevant_docs = gt_ids[row, : args.relevant_k].tolist()
+        retrievable_relevant[qid] = sum(
+            1 for doc in relevant_docs if owners.get(int(doc), set()) - {user}
+        ) / len(relevant_docs)
 
     # ---- embeddings -------------------------------------------------------
     emb_dir = out_dir / "embeddings"
     emb_dir.mkdir(parents=True, exist_ok=True)
-    held_docs = np.asarray(sorted(owners.keys()), dtype=np.int64)
+    # owners is a defaultdict, so lookups above may have added unheld docs with no owners
+    held_docs = np.asarray(sorted(doc for doc, peers in owners.items() if peers), dtype=np.int64)
     docs = load_docs() if docs_cache or held_docs.size > doc_count // 4 else None
     doc_vectors = docs[held_docs] if docs is not None else normalized_copy(doc_matrix[held_docs])
     doc_keys = np.asarray([str(int(d)) for d in held_docs])
@@ -648,6 +666,8 @@ def precompute(args: argparse.Namespace) -> dict[str, Any]:
             "searchable_events": int(searchable.sum()),
             "searchable_fraction": float(searchable.mean()),
             "searchable_fraction_targets_only": float(searchable_targets_only.mean()),
+            "relevant_searchable_fraction": float((retrievable_relevant > 0).mean()),
+            "avg_retrievable_relevant_fraction": float(retrievable_relevant.mean()),
             "events_searchable_only_via_distractor_holders": int((searchable & ~searchable_targets_only).sum()),
         },
         "target_owner_count": {
