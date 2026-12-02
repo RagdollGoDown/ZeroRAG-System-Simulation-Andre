@@ -80,6 +80,7 @@ from src.scenarios import (  # noqa: E402  (sys.path mutation above is intention
     SEEDED_SCENARIOS,
     SYNTHETIC_SUPPORTED_SCENARIOS,
     TRIPCLICK_SUPPORTED_SCENARIOS,
+    UNIFORM_SUPPORTED_SCENARIOS,
 )
 
 
@@ -212,7 +213,7 @@ def _default_seeded_peer_docs_path(*, dataset: str, amazon_category: str | None)
 
 
 # Datasets with a qid -> relevant doc ids file for retrieval_mode=multi_relevant.
-MULTI_RELEVANT_DATASETS = frozenset({"amazon", "synthetic", "tripclick"})
+MULTI_RELEVANT_DATASETS = frozenset({"amazon", "synthetic", "tripclick", "uniform"})
 
 
 def _default_relevant_docs_by_qid_path(*, dataset: str, amazon_category: str | None) -> Path | None:
@@ -224,29 +225,35 @@ def _default_relevant_docs_by_qid_path(*, dataset: str, amazon_category: str | N
     return resolve_dataset_dir(dataset, amazon_category) / RELEVANT_DOC_IDS_BY_QID_FILENAME
 
 
-def _apply_tripclick_default_paths(args: argparse.Namespace) -> None:
-    """Fill unset input paths from the precompute_tripclick.py output dir.
+# Datasets whose inputs all come from one precompute_<dataset>.py output dir,
+# chosen with --<dataset>-dir.
+PRECOMPUTED_DIR_DATASETS = ("tripclick", "uniform")
+
+
+def _apply_precomputed_default_paths(args: argparse.Namespace) -> None:
+    """Fill unset input paths from the precompute_<dataset>.py output dir.
 
     Explicit ``--metadata``/``--searchable-queries``/... flags still win. The
-    randomized trace is the default; pass ``--metadata
+    randomized trace is the default; for TripClick, pass ``--metadata
     <dir>/events_log_order.csv.gz`` to replay events in TripClick log order.
     """
 
     from src.data_root import resolve_dataset_dir
     from src.dataset import RELEVANT_DOC_IDS_BY_QID_FILENAME
 
-    tripclick_dir = Path(args.tripclick_dir) if args.tripclick_dir else resolve_dataset_dir("tripclick")
+    chosen_dir = getattr(args, f"{args.dataset}_dir")
+    dataset_dir = Path(chosen_dir) if chosen_dir else resolve_dataset_dir(args.dataset)
     defaults = {
-        "metadata": tripclick_dir / "metadata_seeded_randomized.csv.gz",
-        "searchable_queries": tripclick_dir / "seeded_searchable_queries.csv.gz",
-        "embedding_manifest": tripclick_dir / "embeddings" / "manifest.json",
-        "seeded_peer_docs": tripclick_dir / "peer_future_doc_ids.json.gz",
-        "relevant_docs_by_qid": tripclick_dir / RELEVANT_DOC_IDS_BY_QID_FILENAME,
+        "metadata": dataset_dir / "metadata_seeded_randomized.csv.gz",
+        "searchable_queries": dataset_dir / "seeded_searchable_queries.csv.gz",
+        "embedding_manifest": dataset_dir / "embeddings" / "manifest.json",
+        "seeded_peer_docs": dataset_dir / "peer_future_doc_ids.json.gz",
+        "relevant_docs_by_qid": dataset_dir / RELEVANT_DOC_IDS_BY_QID_FILENAME,
     }
     for name, path in defaults.items():
         if getattr(args, name) is None:
             setattr(args, name, str(path))
-    print(f"[tripclick] inputs from {tripclick_dir}")
+    print(f"[{args.dataset}] inputs from {dataset_dir}")
 
 
 def _git_commit_or_none() -> str | None:
@@ -558,7 +565,7 @@ def main() -> None:
         "seeded_fixed_inventory",
         "seeded_randomized_timeline",
     )
-    dataset_choices = ("aol", "amazon", "mind", "synthetic", "pubmedqa", "tripclick")
+    dataset_choices = ("aol", "amazon", "mind", "synthetic", "pubmedqa", "tripclick", "uniform")
     amazon_category_choices = tuple(sorted(AMAZON_CATEGORY_SPECS))
 
     parser = argparse.ArgumentParser(description="Run the ZeroRAG simulation")
@@ -587,6 +594,14 @@ def main() -> None:
         help=(
             "Output dir of precompute_tripclick.py (only used when --dataset=tripclick); "
             "defaults to the resolved tripclick dataset dir"
+        ),
+    )
+    parser.add_argument(
+        "--uniform-dir",
+        default=None,
+        help=(
+            "Output dir of precompute_uniform.py (only used when --dataset=uniform); "
+            "defaults to the resolved uniform dataset dir"
         ),
     )
     parser.add_argument(
@@ -978,6 +993,12 @@ def main() -> None:
             f"got --scenario={args.scenario}. Peers get a precomputed inventory and the "
             "trace order is synthetic."
         )
+    if args.dataset == "uniform" and args.scenario not in UNIFORM_SUPPORTED_SCENARIOS:
+        raise SystemExit(
+            f"Uniform dataset only supports scenarios {sorted(UNIFORM_SUPPORTED_SCENARIOS)}; "
+            f"got --scenario={args.scenario}. Peers get a precomputed inventory and the "
+            "trace order is synthetic."
+        )
     if args.execution_mode == "epoch_parallel":
         if args.churn_mode != "none" or args.churn_schedule:
             raise SystemExit("churn ablations require --execution-mode=sequential")
@@ -1019,14 +1040,14 @@ def main() -> None:
             "seeded_randomized_timeline (synthetic trace has no real timeline)"
         )
 
-    if args.dataset == "tripclick" and args.scenario == "seeded_fixed_inventory":
+    if args.dataset in PRECOMPUTED_DIR_DATASETS and args.scenario == "seeded_fixed_inventory":
         args.scenario = "seeded_randomized_timeline"
         print(
-            "[tripclick] aliasing scenario seeded_fixed_inventory -> "
+            f"[{args.dataset}] aliasing scenario seeded_fixed_inventory -> "
             "seeded_randomized_timeline (synthetic trace has no real timeline)"
         )
-    if args.dataset == "tripclick":
-        _apply_tripclick_default_paths(args)
+    if args.dataset in PRECOMPUTED_DIR_DATASETS:
+        _apply_precomputed_default_paths(args)
 
     amazon_category = args.amazon_category if args.dataset == "amazon" else None
     retrieval_mode = args.retrieval_mode
