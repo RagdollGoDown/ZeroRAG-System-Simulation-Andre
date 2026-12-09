@@ -22,7 +22,14 @@ Pipeline:
      With ``--inventory-mode sampled`` a peer instead owns ``--distractors-per-peer``
      docs drawn uniformly from the top-``gt_k`` of its own queries, top-1 not
      forced in.
-  5. Write events / searchable / inventory / relevant-docs / embedding
+  5. Optional hot-topic burst (``--hot-topic``), ported from the ZeroRAG
+     concept-drift experiment (``precompute_pubmedqa_ablation.py``,
+     ``base_event_stream`` mode): one k-means topic's relevant documents are
+     removed from every inventory, a fraction of the event slots inside a
+     window of the randomized trace is overwritten with that topic's queries,
+     and ``--hot-holders`` peers receive all of the topic's documents at the
+     window start through ``drift_owner_injections.json.gz``.
+  6. Write events / searchable / inventory / relevant-docs / embedding
      artifacts in the formats used by ``experiments/run_simulation.py``.
 
 Stored embeddings are L2-normalised: the simulator scores with a raw dot
@@ -45,6 +52,7 @@ import json
 import sys
 import time
 from collections import Counter, defaultdict
+from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
 
@@ -70,6 +78,9 @@ PEER_FUTURE_DOCS_FILENAME = "peer_future_doc_ids.json.gz"
 PEER_DOC_ROLES_FILENAME = "peer_doc_roles.json.gz"
 QUERY_TOPICS_FILENAME = "query_topics.csv.gz"
 SUMMARY_FILENAME = "tripclick_precompute_summary.json"
+# run_simulation.py picks this file up automatically when it sits beside --metadata.
+HOT_TOPIC_INJECTIONS_FILENAME = "drift_owner_injections.json.gz"
+HOT_TOPIC_PHASES = ("pre", "burst", "post")
 
 # PubMedQA defaults from the ZeroRAG paper: 23,904 MeSH topics * alpha 7e-5.
 PAPER_CONCENTRATION = 23_904 * 7e-5
@@ -361,6 +372,260 @@ def build_inventories_sampled(
 
 
 # --------------------------------------------------------------------------- #
+# Stage 5: hot-topic burst (flash crowd)
+# --------------------------------------------------------------------------- #
+@dataclass(slots=True)
+class HotTopicBurst:
+    """Result of :func:`inject_hot_topic`.
+
+    ``source_rows`` / ``topic_ids`` are the trace arrays (indexed by qid) with
+    the burst written in; ``targets_by_peer`` / ``distractors_by_peer`` are the
+    inventories with every hot document removed. Window bounds and
+    ``positions`` are event positions in ``event_order`` (the randomized
+    trace), which is also what ``event_index`` means in ``injections``.
+    """
+
+    topic: int
+    hot_docs: np.ndarray
+    holders: np.ndarray
+    start_index: int
+    end_index: int
+    positions: np.ndarray
+    source_rows: np.ndarray
+    topic_ids: np.ndarray
+    targets_by_peer: dict[int, set[int]]
+    distractors_by_peer: dict[int, list[int]]
+    injections: list[dict[str, int | str]]
+    summary: dict[str, Any]
+
+
+def hot_topic_doc_sets(
+    pools_by_topic: dict[int, np.ndarray], gt_ids: np.ndarray, relevant_k: int
+) -> dict[int, np.ndarray]:
+    """Per topic, the distinct docs in the top-``relevant_k`` of any of its pool queries."""
+
+    return {
+        int(topic): np.unique(gt_ids[pool, :relevant_k]).astype(np.int64)
+        for topic, pool in pools_by_topic.items()
+    }
+
+
+def select_hot_topic(
+    doc_sets: dict[int, np.ndarray],
+    *,
+    requested: int | None,
+    max_docs: int,
+    rng: np.random.Generator,
+) -> int:
+    """Return ``requested``, or a topic drawn uniformly among those with at most ``max_docs`` docs.
+
+    ZeroRAG's concept-drift experiment uses a small topic (10 documents) so
+    that it is held by few peers and the burst stays semantically tight.
+    """
+
+    if requested is not None:
+        if requested not in doc_sets:
+            raise ValueError(f"hot topic {requested} is not a non-empty k-means topic")
+        return int(requested)
+    eligible = sorted(topic for topic, docs in doc_sets.items() if len(docs) <= max_docs)
+    if not eligible:
+        smallest = min(len(docs) for docs in doc_sets.values())
+        raise ValueError(
+            f"no topic has <= {max_docs} relevant docs (smallest has {smallest}); raise --hot-max-docs"
+        )
+    return int(eligible[int(rng.integers(len(eligible)))])
+
+
+def inject_hot_topic(
+    *,
+    topic_ids: np.ndarray,
+    source_rows: np.ndarray,
+    event_order: np.ndarray,
+    pools_by_topic: dict[int, np.ndarray],
+    gt_ids: np.ndarray,
+    relevant_k: int,
+    targets_by_peer: dict[int, set[int]],
+    distractors_by_peer: dict[int, list[int]],
+    peer_count: int,
+    requested_topic: int | None,
+    max_docs: int,
+    start_fraction: float,
+    end_fraction: float,
+    query_fraction: float,
+    holder_count: int,
+    rng: np.random.Generator,
+) -> HotTopicBurst:
+    """Write a hot-topic burst into a sampled trace (inputs are not modified).
+
+    Mirrors ``_build_concept_drift_specs_and_injections`` in
+    ``precompute_pubmedqa_ablation.py`` (``base_event_stream`` mode), with
+    ``holder_count`` holders for the whole topic instead of per document:
+
+    * Hot docs = every doc in the top-``relevant_k`` of any query in the
+      topic's pool. They are removed from all inventories, so the topic's
+      queries cannot succeed before the window opens.
+    * Window = event positions ``[start, end)`` of ``event_order``. Topic
+      queries already in the window are kept; random other slots in it are
+      overwritten (same querier, new query drawn uniformly from the topic's
+      pool) until ``round(query_fraction * window)`` slots hold the topic.
+      The trace length is unchanged.
+    * ``holder_count`` peers, drawn once among peers that held none of the hot
+      docs, each receive every hot doc at event ``start``.
+    """
+
+    if not 0.0 <= start_fraction < end_fraction <= 1.0:
+        raise ValueError("need 0 <= --hot-start-fraction < --hot-end-fraction <= 1")
+    if not 0.0 < query_fraction <= 1.0:
+        raise ValueError("--hot-query-fraction must be in (0, 1]")
+    if holder_count < 1:
+        raise ValueError("--hot-holders must be >= 1")
+
+    event_count = int(event_order.shape[0])
+    start = int(event_count * start_fraction)
+    end = int(event_count * end_fraction)
+    window_slots = end - start
+    if window_slots <= 0:
+        raise ValueError("hot-topic window contains no events")
+    target_count = int(round(window_slots * query_fraction))
+    if target_count <= 0:
+        raise ValueError("--hot-query-fraction produced no hot-topic queries")
+
+    doc_sets = hot_topic_doc_sets(pools_by_topic, gt_ids, relevant_k)
+    topic = select_hot_topic(doc_sets, requested=requested_topic, max_docs=max_docs, rng=rng)
+    hot_docs = doc_sets[topic]
+    hot_set = {int(doc) for doc in hot_docs.tolist()}
+
+    # ---- remove the topic's documents from every inventory ----------------
+    former_owners: set[int] = set()
+    removed_pairs = 0
+    new_targets: dict[int, set[int]] = {}
+    new_distractors: dict[int, list[int]] = {}
+    for peer, docs in targets_by_peer.items():
+        kept = {doc for doc in docs if doc not in hot_set}
+        if len(kept) != len(docs):
+            former_owners.add(int(peer))
+            removed_pairs += len(docs) - len(kept)
+        new_targets[peer] = kept
+    for peer, docs in distractors_by_peer.items():
+        kept_list = [doc for doc in docs if doc not in hot_set]
+        if len(kept_list) != len(docs):
+            former_owners.add(int(peer))
+            removed_pairs += len(docs) - len(kept_list)
+        new_distractors[peer] = kept_list
+
+    # ---- overwrite window slots ------------------------------------------
+    new_topic_ids = topic_ids.copy()
+    new_source_rows = source_rows.copy()
+    window_qids = event_order[start:end]
+    is_topic_in_window = topic_ids[window_qids] == topic
+    existing_positions = np.flatnonzero(is_topic_in_window) + start
+    if existing_positions.size > target_count:
+        raise ValueError(
+            f"window already holds {existing_positions.size} queries of topic {topic}, more than the "
+            f"requested {target_count}; raise --hot-query-fraction or pick another topic"
+        )
+    candidate_positions = np.flatnonzero(~is_topic_in_window) + start
+    added_positions = np.sort(
+        rng.choice(candidate_positions, size=target_count - existing_positions.size, replace=False)
+    )
+    replaced_qids = event_order[added_positions]
+    pool = pools_by_topic[topic]
+    new_topic_ids[replaced_qids] = topic
+    new_source_rows[replaced_qids] = pool[rng.integers(0, len(pool), size=replaced_qids.size)]
+    positions = np.sort(np.concatenate([existing_positions, added_positions]))
+
+    # ---- holders for the whole topic -------------------------------------
+    candidate_peers = np.asarray(
+        [peer for peer in range(peer_count) if peer not in former_owners], dtype=np.int64
+    )
+    used_all_peers = candidate_peers.size < holder_count
+    if used_all_peers:
+        candidate_peers = np.arange(peer_count, dtype=np.int64)
+    if candidate_peers.size < holder_count:
+        raise ValueError(f"--hot-holders {holder_count} exceeds the {peer_count} peers")
+    holders = np.sort(rng.choice(candidate_peers, size=holder_count, replace=False))
+    injections: list[dict[str, int | str]] = [
+        {"event_index": start, "peer_id": int(peer), "doc_id": str(int(doc))}
+        for doc in hot_docs.tolist()
+        for peer in holders.tolist()
+    ]
+
+    # ---- bookkeeping -----------------------------------------------------
+    position_of_qid = np.empty(event_count, dtype=np.int64)
+    position_of_qid[event_order] = np.arange(event_count)
+    is_hot = new_topic_ids == topic
+    hot_positions = position_of_qid[is_hot]
+    other_qids = np.flatnonzero(~is_hot)
+    touches_hot_docs = np.isin(gt_ids[new_source_rows[other_qids], :relevant_k], hot_docs).any(axis=1)
+    summary = {
+        "topic_id": topic,
+        "topic_selection": "requested" if requested_topic is not None else "random",
+        "eligible_topic_count": sum(1 for docs in doc_sets.values() if len(docs) <= max_docs),
+        "max_docs": max_docs,
+        "topic_pool_size": int(len(pool)),
+        "hot_doc_count": int(hot_docs.size),
+        "former_owner_count": len(former_owners),
+        "removed_peer_doc_pairs": removed_pairs,
+        "holder_count": holder_count,
+        "holders": [int(peer) for peer in holders.tolist()],
+        "holders_drawn_from_all_peers": used_all_peers,
+        "injection_count": len(injections),
+        "start_fraction": start_fraction,
+        "end_fraction": end_fraction,
+        "start_event_index": start,
+        "end_event_index": end,
+        "window_slots": window_slots,
+        "query_fraction": query_fraction,
+        "target_hot_query_count": target_count,
+        "existing_hot_queries_in_window": int(existing_positions.size),
+        "replaced_slots": int(added_positions.size),
+        "hot_events_before_window": int((hot_positions < start).sum()),
+        "hot_events_in_window": int(((hot_positions >= start) & (hot_positions < end)).sum()),
+        "hot_events_after_window": int((hot_positions >= end).sum()),
+        "non_hot_events_sharing_hot_docs": int(touches_hot_docs.sum()),
+        "notes": {
+            "holders": "R holders for the whole topic: each holder receives every hot doc at start_event_index.",
+            "before_window": "Hot-topic queries before the window find no holder and are skipped by the simulator.",
+            "event_order": "Burst positions refer to metadata_seeded_randomized.csv.gz only.",
+        },
+    }
+    return HotTopicBurst(
+        topic=topic,
+        hot_docs=hot_docs,
+        holders=holders,
+        start_index=start,
+        end_index=end,
+        positions=positions,
+        source_rows=new_source_rows,
+        topic_ids=new_topic_ids,
+        targets_by_peer=new_targets,
+        distractors_by_peer=new_distractors,
+        injections=injections,
+        summary=summary,
+    )
+
+
+def hot_topic_phase(position: int, start: int, end: int) -> str:
+    if position < start:
+        return HOT_TOPIC_PHASES[0]
+    return HOT_TOPIC_PHASES[1] if position < end else HOT_TOPIC_PHASES[2]
+
+
+def parse_hot_topic(value: str) -> int | str | None:
+    """``none`` (default, no burst), ``random``, or an explicit k-means topic id."""
+
+    lowered = value.strip().lower()
+    if lowered == "none":
+        return None
+    if lowered == "random":
+        return "random"
+    try:
+        return int(lowered)
+    except ValueError as exc:
+        raise argparse.ArgumentTypeError("--hot-topic must be 'none', 'random' or a topic id") from exc
+
+
+# --------------------------------------------------------------------------- #
 # Driver
 # --------------------------------------------------------------------------- #
 def precompute(args: argparse.Namespace) -> dict[str, Any]:
@@ -472,6 +737,45 @@ def precompute(args: argparse.Namespace) -> dict[str, Any]:
             rng=rng,
         )
 
+    # The simulator replays this order by default; the hot-topic window and
+    # the injection event index are positions in it.
+    randomized_order = np.random.default_rng(args.seed + 4).permutation(event_count)
+    position_of_qid = np.empty(event_count, dtype=np.int64)
+    position_of_qid[randomized_order] = np.arange(event_count)
+
+    # ---- hot-topic burst (optional) --------------------------------------
+    burst: HotTopicBurst | None = None
+    if args.hot_topic is not None:
+        pools_by_topic = {int(topic_labels[i]): pool for i, pool in enumerate(pools)}
+        burst = inject_hot_topic(
+            topic_ids=topic_ids,
+            source_rows=source_rows,
+            event_order=randomized_order,
+            pools_by_topic=pools_by_topic,
+            gt_ids=gt_ids,
+            relevant_k=args.relevant_k,
+            targets_by_peer=targets_by_peer,
+            distractors_by_peer=distractors_by_peer,
+            peer_count=args.num_peers,
+            requested_topic=None if args.hot_topic == "random" else int(args.hot_topic),
+            max_docs=args.hot_max_docs,
+            start_fraction=args.hot_start_fraction,
+            end_fraction=args.hot_end_fraction,
+            query_fraction=args.hot_query_fraction,
+            holder_count=args.hot_holders,
+            rng=np.random.default_rng(args.seed + 5),
+        )
+        source_rows = burst.source_rows
+        topic_ids = burst.topic_ids
+        targets_by_peer = burst.targets_by_peer
+        distractors_by_peer = burst.distractors_by_peer
+        target_docs = gt_ids[source_rows, 0]
+        _log(
+            f"hot topic {burst.topic}: {burst.hot_docs.size} docs, "
+            f"{burst.positions.size} queries in events [{burst.start_index}, {burst.end_index}), "
+            f"{burst.holders.size} holders"
+        )
+
     owners: dict[int, set[int]] = defaultdict(set)
     target_owners: dict[int, set[int]] = defaultdict(set)
     for peer, docs in targets_by_peer.items():
@@ -482,13 +786,30 @@ def precompute(args: argparse.Namespace) -> dict[str, Any]:
         for doc in docs:
             owners[doc].add(peer)
 
+    hot_doc_set = {int(d) for d in burst.hot_docs.tolist()} if burst is not None else set()
+    hot_holder_set = {int(p) for p in burst.holders.tolist()} if burst is not None else set()
+
+    def owners_seen_by(qid: int, doc: int, table: dict[int, set[int]]) -> set[int]:
+        """Owners of ``doc`` when event ``qid`` runs: hot holders count from the window start."""
+
+        found = table.get(doc, set())
+        if doc in hot_doc_set and position_of_qid[qid] >= burst.start_index:  # type: ignore[union-attr]
+            return found | hot_holder_set
+        return found
+
     searchable = np.fromiter(
-        (bool(owners[int(d)] - {int(u)}) for u, d in zip(user_ids.tolist(), target_docs.tolist())),
+        (
+            bool(owners_seen_by(qid, int(d), owners) - {int(u)})
+            for qid, (u, d) in enumerate(zip(user_ids.tolist(), target_docs.tolist()))
+        ),
         dtype=bool,
         count=event_count,
     )
     searchable_targets_only = np.fromiter(
-        (bool(target_owners[int(d)] - {int(u)}) for u, d in zip(user_ids.tolist(), target_docs.tolist())),
+        (
+            bool(owners_seen_by(qid, int(d), target_owners) - {int(u)})
+            for qid, (u, d) in enumerate(zip(user_ids.tolist(), target_docs.tolist()))
+        ),
         dtype=bool,
         count=event_count,
     )
@@ -499,14 +820,17 @@ def precompute(args: argparse.Namespace) -> dict[str, Any]:
     for qid, (user, row) in enumerate(zip(user_ids.tolist(), source_rows.tolist())):
         relevant_docs = gt_ids[row, : args.relevant_k].tolist()
         retrievable_relevant[qid] = sum(
-            1 for doc in relevant_docs if owners.get(int(doc), set()) - {user}
+            1 for doc in relevant_docs if owners_seen_by(qid, int(doc), owners) - {user}
         ) / len(relevant_docs)
 
     # ---- embeddings -------------------------------------------------------
     emb_dir = out_dir / "embeddings"
     emb_dir.mkdir(parents=True, exist_ok=True)
-    # owners is a defaultdict, so lookups above may have added unheld docs with no owners
-    held_docs = np.asarray(sorted(doc for doc, peers in owners.items() if peers), dtype=np.int64)
+    # owners is a defaultdict, so lookups above may have added unheld docs with no owners.
+    # Hot docs have no seeded owner but must be embedded, or the simulator drops their injections.
+    held_docs = np.asarray(
+        sorted({doc for doc, peers in owners.items() if peers} | hot_doc_set), dtype=np.int64
+    )
     docs = load_docs() if docs_cache or held_docs.size > doc_count // 4 else None
     doc_vectors = docs[held_docs] if docs is not None else normalized_copy(doc_matrix[held_docs])
     doc_keys = np.asarray([str(int(d)) for d in held_docs])
@@ -537,9 +861,22 @@ def precompute(args: argparse.Namespace) -> dict[str, Any]:
 
     orders = {
         EVENTS_FILENAME: np.arange(event_count),
-        RANDOMIZED_EVENTS_FILENAME: np.random.default_rng(args.seed + 4).permutation(event_count),
+        RANDOMIZED_EVENTS_FILENAME: randomized_order,
         LOG_ORDER_EVENTS_FILENAME: np.lexsort((np.arange(event_count), source_rows)),
     }
+    injections_path = out_dir / HOT_TOPIC_INJECTIONS_FILENAME
+    if burst is not None:
+        # The burst window and injection index only hold in the randomized
+        # order; the other orders would replay the injections at the wrong
+        # time, so they are not written (stale copies are removed).
+        for filename in (EVENTS_FILENAME, LOG_ORDER_EVENTS_FILENAME):
+            orders.pop(filename)
+            (out_dir / filename).unlink(missing_ok=True)
+        with gzip.open(injections_path, "wt", encoding="utf-8") as handle:
+            json.dump(burst.injections, handle)
+    else:
+        # run_simulation.py auto-loads this file, so never leave a stale one behind.
+        injections_path.unlink(missing_ok=True)
     for filename, order in orders.items():
         with _open_text_writer(out_dir / filename) as handle:
             writer = csv.DictWriter(handle, fieldnames=AMAZON_EVENTS_FIELDNAMES)
@@ -558,11 +895,16 @@ def precompute(args: argparse.Namespace) -> dict[str, Any]:
             "qid", "user_id", "query", "source_row", "topic_id", "target_doc_id",
             "target_similarity", "searchable", "searchable_targets_only",
         )
+        if burst is not None:
+            # is_drift_topic is the column src/ablation_metrics.py reads for
+            # --topic-metadata focus/non-focus metrics; event_index and phase
+            # locate each query relative to the burst window.
+            fields += ("event_index", "phase", "is_drift_topic")
         writer = csv.DictWriter(handle, fieldnames=fields)
         writer.writeheader()
         for qid in range(event_count):
             row = int(source_rows[qid])
-            writer.writerow({
+            record = {
                 "qid": qid,
                 "user_id": int(user_ids[qid]),
                 "query": query_key(row),
@@ -572,7 +914,13 @@ def precompute(args: argparse.Namespace) -> dict[str, Any]:
                 "target_similarity": f"{float(gt_scores[row, 0]):.6f}",
                 "searchable": "true" if searchable[qid] else "false",
                 "searchable_targets_only": "true" if searchable_targets_only[qid] else "false",
-            })
+            }
+            if burst is not None:
+                position = int(position_of_qid[qid])
+                record["event_index"] = position
+                record["phase"] = hot_topic_phase(position, burst.start_index, burst.end_index)
+                record["is_drift_topic"] = "true" if int(topic_ids[qid]) == burst.topic else "false"
+            writer.writerow(record)
 
     relevant = {
         str(qid): [str(int(d)) for d in gt_ids[int(source_rows[qid]), : args.relevant_k].tolist()]
@@ -657,6 +1005,18 @@ def precompute(args: argparse.Namespace) -> dict[str, Any]:
                 else {"distractors_per_peer": args.distractors_per_peer}
             ),
             "seed": args.seed,
+            **(
+                {
+                    "hot_topic": args.hot_topic,
+                    "hot_start_fraction": args.hot_start_fraction,
+                    "hot_end_fraction": args.hot_end_fraction,
+                    "hot_query_fraction": args.hot_query_fraction,
+                    "hot_holders": args.hot_holders,
+                    "hot_max_docs": args.hot_max_docs,
+                }
+                if burst is not None
+                else {}
+            ),
         },
         "counts": {
             "events": event_count,
@@ -692,6 +1052,7 @@ def precompute(args: argparse.Namespace) -> dict[str, Any]:
         },
         "trace": trace_summary,
         "inventory": inventory_summary,
+        **({"hot_topic": burst.summary} if burst is not None else {}),
         "elapsed_seconds": round(time.perf_counter() - started, 1),
     }
     _write_json(out_dir / SUMMARY_FILENAME, summary)
@@ -730,6 +1091,29 @@ def build_parser() -> argparse.ArgumentParser:
     parser.add_argument("--distractor-rank-end", type=int, default=100)
     parser.add_argument("--seed", type=int, default=42)
     parser.add_argument("--threads", type=int, default=8)
+
+    hot = parser.add_argument_group(
+        "hot topic",
+        "Flash-crowd burst ported from the ZeroRAG concept-drift experiment "
+        "(precompute_pubmedqa_ablation.py). Off unless --hot-topic is set.",
+    )
+    hot.add_argument(
+        "--hot-topic",
+        type=parse_hot_topic,
+        default=None,
+        help="'none' (default), 'random' (uniform among topics with <= --hot-max-docs docs), "
+        "or a k-means topic id",
+    )
+    hot.add_argument("--hot-start-fraction", type=float, default=0.40,
+                     help="window start, as a fraction of the randomized trace")
+    hot.add_argument("--hot-end-fraction", type=float, default=0.60,
+                     help="window end, as a fraction of the randomized trace")
+    hot.add_argument("--hot-query-fraction", type=float, default=0.30,
+                     help="fraction f of window slots that hold a hot-topic query")
+    hot.add_argument("--hot-holders", type=int, default=10,
+                     help="R peers that receive all of the topic's docs at the window start")
+    hot.add_argument("--hot-max-docs", type=int, default=100,
+                     help="'random' only picks topics whose relevant docs number at most this")
     return parser
 
 
