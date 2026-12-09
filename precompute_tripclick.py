@@ -19,6 +19,9 @@ Pipeline:
      its own queries plus ``d`` topical distractors drawn from ranks
      [distractor_rank_start, distractor_rank_end] of its own queries' ground
      truth (outside the relevant top-k, so never relevant to that query).
+     With ``--inventory-mode sampled`` a peer instead owns ``--distractors-per-peer``
+     docs drawn uniformly from the top-``gt_k`` of its own queries, top-1 not
+     forced in.
   5. Write events / searchable / inventory / relevant-docs / embedding
      artifacts in the formats used by ``experiments/run_simulation.py``.
 
@@ -262,6 +265,23 @@ def sample_trace(
 # --------------------------------------------------------------------------- #
 # Stage 4: inventories
 # --------------------------------------------------------------------------- #
+def _rows_by_peer(user_ids: np.ndarray, source_rows: np.ndarray, peer_count: int):
+    """Yield ``(peer, source rows of that peer's queries)``; ``user_ids`` must be sorted."""
+
+    boundaries = np.searchsorted(user_ids, np.arange(peer_count + 1))
+    for peer in range(peer_count):
+        yield peer, source_rows[boundaries[peer] : boundaries[peer + 1]]
+
+
+def _count_summary(label: str, docs_by_peer: dict[int, list[int]], shortfalls: int) -> dict[str, Any]:
+    counts = np.asarray([len(v) for v in docs_by_peer.values()], dtype=np.int64)
+    return {
+        f"peers_with_{label}_shortfall": shortfalls,
+        f"avg_{label}s_per_peer": float(counts.mean()) if len(counts) else 0.0,
+        f"min_{label}s_per_peer": int(counts.min()) if len(counts) else 0,
+    }
+
+
 def build_inventories(
     *,
     user_ids: np.ndarray,
@@ -275,12 +295,10 @@ def build_inventories(
 ) -> tuple[dict[int, set[int]], dict[int, list[int]], dict[str, Any]]:
     """Targets = top-1 of each own query; distractors = ranks [rank_start, rank_end] (1-based) of own queries."""
 
-    targets_by_peer: dict[int, set[int]] = defaultdict(set)
+    targets_by_peer: dict[int, set[int]] = {}
     distractors_by_peer: dict[int, list[int]] = {}
     shortfalls = 0
-    boundaries = np.searchsorted(user_ids, np.arange(peer_count + 1))
-    for peer in range(peer_count):
-        rows = source_rows[boundaries[peer] : boundaries[peer + 1]]
+    for peer, rows in _rows_by_peer(user_ids, source_rows, peer_count):
         targets = {int(doc) for doc in gt_ids[rows, 0].tolist()}
         targets_by_peer[peer] = targets
         if distractors_per_peer <= 0:
@@ -295,12 +313,50 @@ def build_inventories(
         if len(chosen) < distractors_per_peer:
             shortfalls += 1
         distractors_by_peer[peer] = chosen
-    counts = np.asarray([len(v) for v in distractors_by_peer.values()], dtype=np.int64)
-    summary = {
-        "peers_with_distractor_shortfall": shortfalls,
-        "avg_distractors_per_peer": float(counts.mean()) if len(counts) else 0.0,
-        "min_distractors_per_peer": int(counts.min()) if len(counts) else 0,
-    }
+    return targets_by_peer, distractors_by_peer, _count_summary("distractor", distractors_by_peer, shortfalls)
+
+
+def build_inventories_sampled(
+    *,
+    user_ids: np.ndarray,
+    source_rows: np.ndarray,
+    gt_ids: np.ndarray,
+    peer_count: int,
+    docs_per_peer: int,
+    relevant_k: int,
+    rng: np.random.Generator,
+) -> tuple[dict[int, set[int]], dict[int, list[int]], dict[str, Any]]:
+    """Each peer holds ``docs_per_peer`` docs drawn uniformly, without replacement,
+    from the distinct docs in the top-``gt_k`` of its own queries.
+
+    The own top-1 is not forced in. Returned in the same shape as
+    ``build_inventories``: "targets" are the sampled docs that happen to be the
+    top-1 of one of the peer's queries, "distractors" are the rest.
+    The summary reports, averaged over peers, the fraction of the peer's own
+    top-1 docs and of its own top-``relevant_k`` docs that it ended up holding.
+    """
+
+    targets_by_peer: dict[int, set[int]] = {}
+    distractors_by_peer: dict[int, list[int]] = {}
+    shortfalls = 0
+    own_top1_held: list[float] = []
+    own_topk_held: list[float] = []
+    for peer, rows in _rows_by_peer(user_ids, source_rows, peer_count):
+        pool = np.unique(gt_ids[rows].ravel())
+        if len(pool) < docs_per_peer:
+            shortfalls += 1
+        chosen = rng.choice(pool, size=min(docs_per_peer, len(pool)), replace=False)
+        own_top1 = {int(doc) for doc in gt_ids[rows, 0].tolist()}
+        held = {int(doc) for doc in chosen.tolist()}
+        targets_by_peer[peer] = held & own_top1
+        distractors_by_peer[peer] = sorted(held - own_top1)
+        own_top1_held.append(len(targets_by_peer[peer]) / len(own_top1) if own_top1 else 0.0)
+        own_topk = {int(doc) for doc in gt_ids[rows, :relevant_k].ravel().tolist()}
+        own_topk_held.append(len(held & own_topk) / len(own_topk) if own_topk else 0.0)
+    docs_by_peer = {p: [*targets_by_peer[p], *distractors_by_peer[p]] for p in targets_by_peer}
+    summary = _count_summary("doc", docs_by_peer, shortfalls)
+    summary["avg_own_top1_held_fraction"] = float(np.mean(own_top1_held)) if own_top1_held else 0.0
+    summary["avg_own_topk_held_fraction"] = float(np.mean(own_topk_held)) if own_topk_held else 0.0
     return targets_by_peer, distractors_by_peer, summary
 
 
@@ -318,8 +374,13 @@ def precompute(args: argparse.Namespace) -> dict[str, Any]:
 
     if not 1 <= args.relevant_k <= args.gt_k:
         raise SystemExit("--relevant-k must be within [1, --gt-k]")
-    if args.distractors_per_peer > 0 and not (args.relevant_k < args.distractor_rank_start <= args.distractor_rank_end <= args.gt_k):
-        raise SystemExit("distractor ranks must satisfy relevant_k < start <= end <= gt_k")
+    if args.inventory_mode == "targets":
+        if args.distractors_per_peer > 0 and not (
+            args.relevant_k < args.distractor_rank_start <= args.distractor_rank_end <= args.gt_k
+        ):
+            raise SystemExit("distractor ranks must satisfy relevant_k < start <= end <= gt_k")
+    elif args.inventory_mode == "sampled" and args.distractors_per_peer < args.relevant_k:
+        raise SystemExit("--distractors-per-peer must be >= k")
 
     # ---- queries -----------------------------------------------------------
     query_source = args.query_source
@@ -389,16 +450,27 @@ def precompute(args: argparse.Namespace) -> dict[str, Any]:
     event_count = int(user_ids.shape[0])
     target_docs = gt_ids[source_rows, 0]
 
-    targets_by_peer, distractors_by_peer, inventory_summary = build_inventories(
-        user_ids=user_ids,
-        source_rows=source_rows,
-        gt_ids=gt_ids,
-        peer_count=args.num_peers,
-        distractors_per_peer=args.distractors_per_peer,
-        rank_start=args.distractor_rank_start,
-        rank_end=args.distractor_rank_end,
-        rng=rng,
-    )
+    if args.inventory_mode == "targets":
+        targets_by_peer, distractors_by_peer, inventory_summary = build_inventories(
+            user_ids=user_ids,
+            source_rows=source_rows,
+            gt_ids=gt_ids,
+            peer_count=args.num_peers,
+            distractors_per_peer=args.distractors_per_peer,
+            rank_start=args.distractor_rank_start,
+            rank_end=args.distractor_rank_end,
+            rng=rng,
+        )
+    else:
+        targets_by_peer, distractors_by_peer, inventory_summary = build_inventories_sampled(
+            user_ids=user_ids,
+            source_rows=source_rows,
+            gt_ids=gt_ids,
+            peer_count=args.num_peers,
+            docs_per_peer=args.distractors_per_peer,
+            relevant_k=args.relevant_k,
+            rng=rng,
+        )
 
     owners: dict[int, set[int]] = defaultdict(set)
     target_owners: dict[int, set[int]] = defaultdict(set)
@@ -420,11 +492,21 @@ def precompute(args: argparse.Namespace) -> dict[str, Any]:
         dtype=bool,
         count=event_count,
     )
+    # Same check over each event's whole relevant set (top-relevant_k), as the
+    # multi_relevant simulator scores it, but excluding the querier, whose own
+    # copies a search never counts.
+    retrievable_relevant = np.empty(event_count, dtype=np.float64)
+    for qid, (user, row) in enumerate(zip(user_ids.tolist(), source_rows.tolist())):
+        relevant_docs = gt_ids[row, : args.relevant_k].tolist()
+        retrievable_relevant[qid] = sum(
+            1 for doc in relevant_docs if owners.get(int(doc), set()) - {user}
+        ) / len(relevant_docs)
 
     # ---- embeddings -------------------------------------------------------
     emb_dir = out_dir / "embeddings"
     emb_dir.mkdir(parents=True, exist_ok=True)
-    held_docs = np.asarray(sorted(owners.keys()), dtype=np.int64)
+    # owners is a defaultdict, so lookups above may have added unheld docs with no owners
+    held_docs = np.asarray(sorted(doc for doc, peers in owners.items() if peers), dtype=np.int64)
     docs = load_docs() if docs_cache or held_docs.size > doc_count // 4 else None
     doc_vectors = docs[held_docs] if docs is not None else normalized_copy(doc_matrix[held_docs])
     doc_keys = np.asarray([str(int(d)) for d in held_docs])
@@ -564,9 +646,16 @@ def precompute(args: argparse.Namespace) -> dict[str, Any]:
             "concentration_T_alpha": concentration,
             "dirichlet_alpha": alpha,
             "topic_choice": args.topic_choice,
-            "distractors_per_peer": args.distractors_per_peer,
-            "distractor_rank_start": args.distractor_rank_start,
-            "distractor_rank_end": args.distractor_rank_end,
+            "inventory_mode": args.inventory_mode,
+            **(
+                {
+                    "distractors_per_peer": args.distractors_per_peer,
+                    "distractor_rank_start": args.distractor_rank_start,
+                    "distractor_rank_end": args.distractor_rank_end,
+                }
+                if args.inventory_mode == "targets"
+                else {"distractors_per_peer": args.distractors_per_peer}
+            ),
             "seed": args.seed,
         },
         "counts": {
@@ -577,6 +666,8 @@ def precompute(args: argparse.Namespace) -> dict[str, Any]:
             "searchable_events": int(searchable.sum()),
             "searchable_fraction": float(searchable.mean()),
             "searchable_fraction_targets_only": float(searchable_targets_only.mean()),
+            "relevant_searchable_fraction": float((retrievable_relevant > 0).mean()),
+            "avg_retrievable_relevant_fraction": float(retrievable_relevant.mean()),
             "events_searchable_only_via_distractor_holders": int((searchable & ~searchable_targets_only).sum()),
         },
         "target_owner_count": {
@@ -625,7 +716,16 @@ def build_parser() -> argparse.ArgumentParser:
     parser.add_argument("--queries-per-peer", type=int, default=30)
     parser.add_argument("--concentration", type=float, default=PAPER_CONCENTRATION, help="T * alpha")
     parser.add_argument("--topic-choice", choices=("size", "uniform"), default="size")
-    parser.add_argument("--distractors-per-peer", type=int, default=500)
+    parser.add_argument(
+        "--inventory-mode",
+        choices=("targets", "sampled"),
+        default="targets",
+        help="targets: own top-1s + distractors from the distractor rank range; "
+        "sampled: --distractors-per-peer docs drawn uniformly from the top-gt_k of own queries",
+    )
+    parser.add_argument("--distractors-per-peer", type=int, default=500, 
+                        help="extra docs per peer outside the top-1 of its own queries" \
+                        "or inventory size in sampled mode")
     parser.add_argument("--distractor-rank-start", type=int, default=11)
     parser.add_argument("--distractor-rank-end", type=int, default=100)
     parser.add_argument("--seed", type=int, default=42)
