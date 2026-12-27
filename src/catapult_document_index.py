@@ -27,8 +27,13 @@ bucket (``num_hash`` dot products), counted in
 ``document_index_hash_dot_products``. Without catapults Catapult still
 computes that hash but never uses it, so nothing is counted.
 
-Only comparisons made by lookups are counted. Comparisons spent building and
-updating the graph are in ``graph.update_stats`` and not yet reported.
+Lookups add their comparisons to the caller's ``VectorComparisonCounts``.
+Comparisons spent changing the graph (``graph.update_stats``) are kept on the
+index instead: ``build_comparisons`` for building it from the exact-scan
+catalog, ``update_comparisons`` for later upserts and consolidations (removals
+are mostly lazy and cost little until consolidated). ``maintenance_comparisons`` is
+their sum; the network reads its change around a doc store to charge the query
+that caused it, and sums it over peers for the run.
 
 The graph uses squared L2 distance; similarities are reported as ``1 - d / 2``,
 which equals the dot product used by ``DocumentCatalog`` for unit vectors.
@@ -50,6 +55,10 @@ class CatapultGraphDocumentIndex:
         "_catalog",
         "_graph",
         "_rng",
+        "build_comparisons",
+        "update_comparisons",
+        "consolidations",
+        "bucket_traffic",
         "catapults_enabled",
         "graph_min_size",
         "consolidate_fraction",
@@ -67,10 +76,16 @@ class CatapultGraphDocumentIndex:
         search_beam_width: int = 32,
         num_hash: int = 8,
         seed: int = 42,
+        bucket_traffic=None,
     ) -> None:
         self._catalog = DocumentCatalog()
         self._graph = None
         self._rng = np.random.default_rng(seed)
+        self.build_comparisons = 0
+        self.update_comparisons = 0
+        self.consolidations = 0
+        # Optional src.bucket_usage.BucketTraffic for this peer's catapult buckets.
+        self.bucket_traffic = bucket_traffic
         self.catapults_enabled = catapults_enabled
         self.graph_min_size = graph_min_size
         self.consolidate_fraction = consolidate_fraction
@@ -85,6 +100,14 @@ class CatapultGraphDocumentIndex:
         return len(self._graph)
 
     @property
+    def maintenance_comparisons(self) -> int:
+        """Comparisons spent building and updating the graph so far (not lookups)."""
+        return self.build_comparisons + self.update_comparisons
+
+    def _update_dists(self) -> int:
+        return self._graph.update_stats.dists_computed
+
+    @property
     def graph(self):
         """The ``catapultpy.VamanaIndex``, or ``None`` while the peer is small."""
         return self._graph
@@ -92,8 +115,10 @@ class CatapultGraphDocumentIndex:
     def upsert(self, doc_id: str, embedding: np.ndarray) -> None:
         vector = np.asarray(embedding, dtype=np.float32)
         if self._graph is not None:
+            before = self._update_dists()
             self._graph.upsert(doc_id, vector)
             self._maybe_consolidate()
+            self.update_comparisons += self._update_dists() - before
             return
         self._catalog.upsert(doc_id, vector)
         if self._catalog.size >= self.graph_min_size:
@@ -103,8 +128,12 @@ class CatapultGraphDocumentIndex:
         if self._graph is None:
             self._catalog.remove(doc_id)
             return
+        before = self._update_dists()
         if self._graph.remove(doc_id):
             self._maybe_consolidate()
+        # Measured around the whole call: most removals are lazy and free, but
+        # not all of them (e.g. when the removed node must be replaced).
+        self.update_comparisons += self._update_dists() - before
 
     def clear(self) -> None:
         self._catalog.clear()
@@ -133,6 +162,7 @@ class CatapultGraphDocumentIndex:
             beam_width=self.search_beam_width,
             start_keys=start_keys,
         )
+        self._count_bucket_traffic(query_embedding)
         if comparison_counts is not None:
             comparison_counts.neighbor_doc_vector_comparisons += result.dists_computed
             self._count_search_hash(comparison_counts)
@@ -164,13 +194,32 @@ class CatapultGraphDocumentIndex:
             beam_width=max(self.search_beam_width, k),
             start_keys=start_keys,
         )
+        self._count_bucket_traffic(query_embedding)
         if comparison_counts is not None:
             comparison_counts.local_doc_vector_comparisons += result.dists_computed
+            comparison_counts.local_graph_searches += 1
+            if result.used_catapults:
+                comparison_counts.local_graph_searches_used_catapults += 1
             self._count_search_hash(comparison_counts)
         return [
             (doc_id, 1.0 - float(distance) / 2.0)
             for doc_id, distance in zip(result.keys, result.distances)
         ]
+
+    def _count_bucket_traffic(self, query: np.ndarray) -> None:
+        """A catapult search reads its bucket and caches its best result there."""
+        if self.bucket_traffic is None or not self.catapults_enabled:
+            return
+        # Measurement only: hashes the query again, not counted as cost.
+        signature = self._graph.bucket_of(np.asarray(query, dtype=np.float32))
+        self.bucket_traffic.lookup(signature)
+        self.bucket_traffic.insert(signature)
+
+    def bucket_sizes(self) -> list[int]:
+        """Catapults cached in each bucket; empty without a graph or catapults."""
+        if self._graph is None:
+            return []
+        return list(self._graph.catapult_bucket_sizes())
 
     def _count_search_hash(self, comparison_counts: VectorComparisonCounts) -> None:
         if self.catapults_enabled:
@@ -191,6 +240,7 @@ class CatapultGraphDocumentIndex:
             [catalog.doc_ids[row] for row in order],
             catalog.vectors[order],
         )
+        self.build_comparisons += graph.update_stats.dists_computed
         self._graph = graph
         catalog.clear()
 
@@ -198,3 +248,4 @@ class CatapultGraphDocumentIndex:
         graph = self._graph
         if graph.pending_deletes > self.consolidate_fraction * len(graph):
             graph.consolidate()
+            self.consolidations += 1

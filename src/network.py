@@ -10,7 +10,13 @@ from typing import Iterable
 import numpy as np
 
 from src.dataset import QueryEvent
-from src.metrics import MetricsTracker, QueryLog
+from src.metrics import (
+    CONCENTRATION_FIELDS,
+    RANK_FIELDS,
+    USAGE_FIELDS,
+    MetricsTracker,
+    QueryLog,
+)
 from src.peer import (
     DocumentCatalog,
     DocumentIndex,
@@ -20,6 +26,12 @@ from src.peer import (
     RoutedQueryMemory,
     StartKeyCache,
     VectorComparisonCounts,
+)
+from src.referral_concentration import (
+    RankedHolders,
+    ReferralWalk,
+    note_holder_coverage,
+    rank_relevant_docs,
 )
 from src.routing import (
     SearchResult,
@@ -54,7 +66,6 @@ class SimulationConfig:
     routed_query_memory: str = "linear"
     catapult_num_hash: int = 8
     catapult_bucket_capacity: int = 40
-    catapult_lsh_seed: int = 42
     document_index: str = "linear"
     # Beam width of graph document-index searches; top-k searches use at least k.
     graph_beam_width: int = 8
@@ -65,11 +76,17 @@ class SimulationConfig:
     # Per-peer cache of other peers' search results, sent back as start keys.
     start_key_cache: str = "none"
     start_key_num_hash: int = 8
+    # Pairs kept per LSH bucket (catapult_buckets) or per peer (per_peer).
     start_key_bucket_capacity: int = 100
     # Final results recorded per query (closest over all peers); None = local_search_k.
     start_key_record_k: int | None = None
     # Start keys sent per query; None sends up to the record count.
     start_key_max_keys: int | None = None
+    # Advertisements neighbors score per peer (k-medoids); 0 scores every owned doc.
+    advertisement_size: int = 0
+    # Rebuild once changed docs exceed this fraction of the peer's doc count.
+    advertisement_refresh_fraction: float = 0.1
+    advertisement_kmeans_iters: int = 20
     max_owned_docs: int = 0
     profile_search: bool = False
     churn_mode: str = "none"
@@ -121,7 +138,13 @@ class SimulationConfig:
             if self.selection_mode == "random_walk":
                 # Random-walk probes check owned-doc ids and may hold no vectors.
                 raise ValueError("local_hit_mode='search' does not support selection_mode='random_walk'")
-        if self.start_key_cache not in {"none", "catapult_buckets"}:
+        if self.advertisement_size < 0:
+            raise ValueError("advertisement_size must be >= 0")
+        if self.advertisement_refresh_fraction < 0:
+            raise ValueError("advertisement_refresh_fraction must be >= 0")
+        if self.advertisement_kmeans_iters < 1:
+            raise ValueError("advertisement_kmeans_iters must be >= 1")
+        if self.start_key_cache not in {"none", "catapult_buckets", "per_peer", "per_peer_nearest"}:
             raise ValueError(f"Unsupported start_key_cache={self.start_key_cache!r}")
         if self.start_key_cache != "none" and self.local_hit_mode != "search":
             raise ValueError("start_key_cache requires local_hit_mode='search'")
@@ -189,6 +212,8 @@ class EmbeddingLookup:
 
 class ZeroRAGNetwork:
     PROGRESS_LOG_INTERVAL = 5_000
+    _ROUTED_QUERY_MEMORY_LSH_STREAM = 0
+    _START_KEY_CACHE_LSH_STREAM = 1
 
     def __init__(
         self,
@@ -202,6 +227,15 @@ class ZeroRAGNetwork:
         self.doc_lookup = doc_lookup
         self.config = config
         self.rng = np.random.default_rng(config.random_seed)
+        # Graph build/update comparisons spent by seed_peer_docs (see graph_maintenance_stats).
+        self.seeding_graph_comparisons = 0
+        # LSH bucket traffic per bucketed structure (see src/bucket_usage.py):
+        # network-wide lookups per bucket, and their spread every metrics_window events.
+        self._bucket_lookups: dict[str, np.ndarray] = {}
+        self._bucket_lookups_at_last_window: dict[str, np.ndarray] = {}
+        self._bucket_windows: dict[str, list[dict[str, object]]] = {}
+        self._events_seen = 0
+        self._events_at_last_window = 0
         self.search_profile = {
             "enabled": config.profile_search,
             "executed_queries": 0,
@@ -216,9 +250,10 @@ class ZeroRAGNetwork:
                 max_neighbors=config.max_neighbors,
                 max_routed_queries=config.max_routed_queries,
                 max_owned_docs=config.max_owned_docs,
-                routed_query_memory=self._new_routed_query_memory(),
+                routed_query_memory=self._new_routed_query_memory(peer_id),
                 owned_doc_catalog=self._new_document_index(),
-                start_key_cache=self._new_start_key_cache(),
+                start_key_cache=self._new_start_key_cache(peer_id),
+                advertisements=self._new_advertisements(peer_id),
             )
             if (
                 self.PROGRESS_LOG_INTERVAL > 0
@@ -324,7 +359,14 @@ class ZeroRAGNetwork:
             return
         self.incoming_connections[target_peer_id].add(source_peer_id)
 
-    def _new_routed_query_memory(self) -> RoutedQueryMemory | None:
+    def _lsh_seed(self, peer_id: int, stream_id: int) -> int:
+        seed_sequence = np.random.SeedSequence(
+            self.config.random_seed,
+            spawn_key=(stream_id, peer_id),
+        )
+        return int(seed_sequence.generate_state(1, dtype=np.uint32)[0])
+
+    def _new_routed_query_memory(self, peer_id: int) -> RoutedQueryMemory | None:
         """Build a peer's routed-query memory; ``None`` selects Peer's linear default."""
 
         if self.config.routed_query_memory != "catapult_buckets":
@@ -336,7 +378,10 @@ class ZeroRAGNetwork:
             resolve_query_embedding=self.query_lookup.get_by_index,
             num_hash=self.config.catapult_num_hash,
             bucket_capacity=self.config.catapult_bucket_capacity,
-            seed=self.config.catapult_lsh_seed,
+            seed=self._lsh_seed(peer_id, self._ROUTED_QUERY_MEMORY_LSH_STREAM),
+            bucket_traffic=self._new_bucket_traffic(
+                "routed_query_memory", 2**self.config.catapult_num_hash
+            ),
         )
 
     def _new_document_index(self) -> DocumentIndex:
@@ -346,28 +391,245 @@ class ZeroRAGNetwork:
             return DocumentCatalog()
         from src.catapult_document_index import CatapultGraphDocumentIndex
 
-        return CatapultGraphDocumentIndex(
+        index = CatapultGraphDocumentIndex(
             catapults_enabled=self.config.document_index == "vamana_catapults",
             search_beam_width=self.config.graph_beam_width,
         )
+        if index.catapults_enabled:
+            index.bucket_traffic = self._new_bucket_traffic("local_catapults", 2**index.num_hash)
+        return index
 
-    def _new_start_key_cache(self) -> StartKeyCache | None:
+    def _new_start_key_cache(self, peer_id: int) -> StartKeyCache | None:
         """Build a peer's start-key cache; ``None`` sends no start keys."""
 
         if self.config.start_key_cache == "none":
             return None
+        record_k = self.config.start_key_record_k or self.config.local_search_k
+        if self.config.start_key_cache == "per_peer":
+            from src.per_peer_start_key_cache import PerPeerStartKeyCache
+
+            return PerPeerStartKeyCache(
+                record_k=record_k,
+                max_keys=self.config.start_key_max_keys,
+                capacity=self.config.start_key_bucket_capacity,
+            )
+        if self.config.start_key_cache == "per_peer_nearest":
+            from src.per_peer_start_key_cache import NearestPerPeerStartKeyCache
+
+            return NearestPerPeerStartKeyCache(
+                doc_index_of=self.doc_lookup.index_of,
+                doc_embeddings=self.doc_lookup.embeddings,
+                record_k=record_k,
+                max_keys=self.config.start_key_max_keys,
+                capacity=self.config.start_key_bucket_capacity,
+            )
         from src.catapult_start_key_cache import CatapultStartKeyCache
 
         return CatapultStartKeyCache(
             dim=int(self.query_lookup.embeddings.shape[1]),
             doc_index_of=self.doc_lookup.index_of,
             doc_id_at=self.doc_lookup.key_at,
-            record_k=self.config.start_key_record_k or self.config.local_search_k,
+            record_k=record_k,
             max_keys=self.config.start_key_max_keys,
             num_hash=self.config.start_key_num_hash,
             bucket_capacity=self.config.start_key_bucket_capacity,
-            seed=self.config.catapult_lsh_seed,
+            seed=self._lsh_seed(peer_id, self._START_KEY_CACHE_LSH_STREAM),
+            bucket_traffic=self._new_bucket_traffic(
+                "start_key_cache", 2**self.config.start_key_num_hash
+            ),
         )
+
+    def _new_bucket_traffic(self, kind: str, num_buckets: int):
+        from src.bucket_usage import BucketTraffic
+
+        shared = self._bucket_lookups.get(kind)
+        if shared is None:
+            shared = np.zeros(num_buckets, dtype=np.int64)
+            self._bucket_lookups[kind] = shared
+            self._bucket_lookups_at_last_window[kind] = shared.copy()
+            self._bucket_windows[kind] = []
+        return BucketTraffic(num_buckets, shared_lookups=shared)
+
+    def _snapshot_bucket_windows(self) -> None:
+        """Record how this window's bucket lookups spread, per bucketed structure."""
+        from src.bucket_usage import distribution_summary
+
+        for kind, lookups in self._bucket_lookups.items():
+            previous = self._bucket_lookups_at_last_window[kind]
+            summary = distribution_summary(lookups - previous)
+            self._bucket_windows[kind].append({"events_seen": self._events_seen, **summary})
+            self._bucket_lookups_at_last_window[kind] = lookups.copy()
+        self._events_at_last_window = self._events_seen
+
+    def routed_query_memory_fill_stats(self) -> dict[str, object] | None:
+        """How full the peers' routed-query memories got, read once at the end of a run.
+
+        ``removed`` is ``inserts - entries``: evictions for the linear memory; for
+        the bucket memory also repeats of a pair already cached (kept once).
+        """
+        memories = [
+            peer.routed_query_memory
+            for peer in self.peers.values()
+            if hasattr(peer.routed_query_memory, "inserts")
+        ]
+        if not memories:
+            return None
+
+        def block(values: list[int]) -> dict[str, float | int]:
+            array = np.asarray(values, dtype=np.int64)
+            return {
+                "total": int(array.sum()),
+                "mean": float(array.mean()),
+                "median": float(np.median(array)),
+                "min": int(array.min()),
+                "max": int(array.max()),
+            }
+
+        entries = [memory.entry_count for memory in memories]
+        inserts = [memory.inserts for memory in memories]
+        capacity = memories[0].capacity
+        return {
+            "kind": self.config.routed_query_memory,
+            "capacity_per_peer": capacity,
+            "peers": len(memories),
+            "entries": block(entries),
+            "full_peer_share": (
+                float(np.mean([count >= capacity for count in entries])) if capacity else None
+            ),
+            "inserts": block(inserts),
+            "removed": block([insert - entry for insert, entry in zip(inserts, entries)]),
+        }
+
+    def _relevant_holder_peer_ids(
+        self, querier_peer_id: int, relevant_doc_ids: Iterable[str]
+    ) -> set[int]:
+        """Active peers other than the querier that hold one of ``relevant_doc_ids``."""
+        return {
+            owner
+            for doc_id in relevant_doc_ids
+            for owner in self.doc_owners.get(doc_id, ())
+            if owner != querier_peer_id and owner in self.active_peer_ids
+        }
+
+    def _ranked_relevant_holders(
+        self,
+        event: QueryEvent,
+        query_embedding: np.ndarray,
+        *,
+        relevant_doc_ids: Iterable[str],
+        searchable_doc_ids: Iterable[str],
+    ) -> RankedHolders:
+        """Holders of each relevant doc, most similar doc first.
+
+        Every relevant doc gets a rank so ranks mean the same across queries; only
+        the docs this walk looks for (``searchable_doc_ids``) get holders, the
+        rest count as held by nobody.
+        """
+        ranked = rank_relevant_docs(
+            query_embedding,
+            [doc_id for doc_id in relevant_doc_ids if doc_id in self.doc_lookup],
+            self.doc_lookup.get,
+        )
+        searchable = set(searchable_doc_ids)
+        return RankedHolders(
+            [
+                self._relevant_holder_peer_ids(event.user_id, (doc_id,))
+                if doc_id in searchable
+                else ()
+                for doc_id in ranked
+            ]
+        )
+
+    def bucket_usage_stats(self) -> dict[str, object] | None:
+        """Bucket traffic spread per bucketed structure; None when none is in use."""
+        from src.bucket_usage import structure_summary
+
+        if not self._bucket_lookups:
+            return None
+        if self._events_seen > self._events_at_last_window:
+            self._snapshot_bucket_windows()  # the last window, full or partial
+        structures = {
+            "routed_query_memory": lambda peer: peer.routed_query_memory,
+            "start_key_cache": lambda peer: peer.start_key_cache,
+            "local_catapults": lambda peer: peer.owned_doc_catalog,
+        }
+        stats: dict[str, object] = {}
+        for kind, shared in self._bucket_lookups.items():
+            owners = [structures[kind](peer) for peer in self.peers.values()]
+            owners = [owner for owner in owners if getattr(owner, "bucket_traffic", None) is not None]
+            stats[kind] = structure_summary(
+                [owner.bucket_traffic for owner in owners],
+                [owner.bucket_sizes() for owner in owners],
+                num_buckets=len(shared),
+                windows=self._bucket_windows[kind],
+            )
+        return stats
+
+    def _new_advertisements(self, peer_id: int):
+        if self.config.advertisement_size <= 0:
+            return None
+        from src.advertisements import AdvertisementSet
+
+        return AdvertisementSet(
+            size=self.config.advertisement_size,
+            refresh_fraction=self.config.advertisement_refresh_fraction,
+            kmeans_iters=self.config.advertisement_kmeans_iters,
+            seed=self.config.random_seed,
+            peer_id=peer_id,
+        )
+
+    def build_advertisements(self) -> None:
+        """Compute every peer's advertisements now (after seeding), not at first lookup."""
+        for peer in self.peers.values():
+            if peer.advertisements is not None and peer.owned_docs:
+                peer.advertisements.rebuild(peer.owned_docs)
+
+    def advertisement_stats(self) -> dict[str, float | int] | None:
+        """Per-run advertisement cost and size; None when advertisements are uncapped."""
+        sets = [peer.advertisements for peer in self.peers.values() if peer.advertisements is not None]
+        if not sets:
+            return None
+        advertised = np.asarray([len(ads.doc_ids) for ads in sets], dtype=np.int64)
+        return {
+            "advertisement_size": self.config.advertisement_size,
+            "peers": len(sets),
+            "builds": int(sum(ads.builds for ads in sets)),
+            "build_comparisons": int(sum(ads.build_comparisons for ads in sets)),
+            "advertised_docs_mean": float(advertised.mean()),
+            "advertised_docs_min": int(advertised.min()),
+            "advertised_docs_max": int(advertised.max()),
+        }
+
+    def _graph_indexes(self) -> list:
+        return [
+            peer.owned_doc_catalog
+            for peer in self.peers.values()
+            if hasattr(peer.owned_doc_catalog, "build_comparisons")
+        ]
+
+    def _total_graph_maintenance(self) -> int:
+        return int(sum(index.maintenance_comparisons for index in self._graph_indexes()))
+
+    def graph_maintenance_stats(self) -> dict[str, int] | None:
+        """Graph build/update comparisons summed over peers; None without graph indexes.
+
+        ``seeding_comparisons`` is the startup cost of loading the seeded docs;
+        ``run_comparisons`` is everything after (stored search results, churn
+        replacements, ownership injections). Per-query charges are in the query log.
+        """
+        indexes = self._graph_indexes()
+        if not indexes:
+            return None
+        total = self._total_graph_maintenance()
+        seeding = min(self.seeding_graph_comparisons, total)
+        return {
+            "peers_with_graph": sum(1 for index in indexes if index.graph is not None),
+            "seeding_comparisons": seeding,
+            "run_comparisons": total - seeding,
+            "build_comparisons": int(sum(index.build_comparisons for index in indexes)),
+            "update_comparisons": int(sum(index.update_comparisons for index in indexes)),
+            "consolidations": int(sum(index.consolidations for index in indexes)),
+        }
 
     def add_peer(self, peer_id: int) -> Peer:
         peer = self.peers.get(peer_id)
@@ -377,9 +639,10 @@ class ZeroRAGNetwork:
                 max_neighbors=self.config.max_neighbors,
                 max_routed_queries=self.config.max_routed_queries,
                 max_owned_docs=self.config.max_owned_docs,
-                routed_query_memory=self._new_routed_query_memory(),
+                routed_query_memory=self._new_routed_query_memory(peer_id),
                 owned_doc_catalog=self._new_document_index(),
-                start_key_cache=self._new_start_key_cache(),
+                start_key_cache=self._new_start_key_cache(peer_id),
+                advertisements=self._new_advertisements(peer_id),
             )
             self.peers[peer_id] = peer
         self.active_peer_ids.add(peer_id)
@@ -523,6 +786,10 @@ class ZeroRAGNetwork:
                 seeded_peer_count += 1
 
         self._invalidate_availability_cache()
+        self.build_advertisements()
+        # Graph work spent loading the seeded docs (a build at graph_min_size docs,
+        # then one upsert per further doc): startup cost, charged to no query.
+        self.seeding_graph_comparisons = self._total_graph_maintenance()
         return {
             "seeded_peer_count": seeded_peer_count,
             "seeded_doc_assignments": seeded_doc_assignments,
@@ -658,6 +925,11 @@ class ZeroRAGNetwork:
             if cache is not None
             else None
         )
+        if cache is not None and comparison_counts is not None:
+            comparison_counts.start_key_lookups += 1
+            if start_keys:
+                comparison_counts.start_key_hits += 1
+                comparison_counts.start_keys_sent += len(start_keys)
         response = self.peers[peer_id].respond_to_query(
             query_embedding=query_embedding,
             query_index=query_index,
@@ -674,6 +946,10 @@ class ZeroRAGNetwork:
             local_search_k=self.config.local_search_k if searches else None,
             start_keys=start_keys,
         )
+        if start_keys and comparison_counts is not None:
+            comparison_counts.start_keys_in_results += len(
+                set(start_keys).intersection(response.searched_doc_ids)
+            )
         return response
 
     def _run_random_user_probe(
@@ -768,6 +1044,10 @@ class ZeroRAGNetwork:
         )
 
     def process_event(self, event: QueryEvent, metrics: MetricsTracker) -> None:
+        if self._bucket_lookups:
+            if self._events_seen and self._events_seen % max(1, self.config.metrics_window) == 0:
+                self._snapshot_bucket_windows()
+            self._events_seen += 1
         self._apply_pending_ownership_injections(event.event_index)
         if event.user_id not in self.active_peer_ids:
             metrics.note_skipped_query("inactive_peer")
@@ -824,6 +1104,7 @@ class ZeroRAGNetwork:
 
         comparison_counts = VectorComparisonCounts()
         search_started_at = time.perf_counter() if self.config.profile_search else 0.0
+        ranked_holders = None
         if self.config.selection_mode == "random_walk":
             search_result = self._run_random_user_probe(
                 querier_peer_id=event.user_id,
@@ -833,15 +1114,29 @@ class ZeroRAGNetwork:
         else:
             query_index = self.query_lookup.index_of(event.query_text)
             query_embedding = self.query_lookup.get_by_index(query_index)
-            query_peer = lambda peer_id: self._query_peer(
-                peer_id,
-                query_embedding=query_embedding,
-                query_index=query_index,
-                target_doc_id=event.clicked_doc_id,
-                original_peer_id=event.user_id,
-                comparison_counts=comparison_counts,
-                relevant_doc_ids=available_relevant_doc_ids if is_multi_relevant else None,
+            ranked_holders = self._ranked_relevant_holders(
+                event,
+                query_embedding,
+                relevant_doc_ids=relevant_doc_ids if is_multi_relevant else (event.clicked_doc_id,),
+                searchable_doc_ids=(
+                    available_relevant_doc_ids if is_multi_relevant else (event.clicked_doc_id,)
+                ),
             )
+            walk = ReferralWalk(comparison_counts, ranked_holders)
+
+            def query_peer(peer_id: int) -> PeerResponse:
+                response = self._query_peer(
+                    peer_id,
+                    query_embedding=query_embedding,
+                    query_index=query_index,
+                    target_doc_id=event.clicked_doc_id,
+                    original_peer_id=event.user_id,
+                    comparison_counts=comparison_counts,
+                    relevant_doc_ids=available_relevant_doc_ids if is_multi_relevant else None,
+                )
+                walk.observe(peer_id, response.referrals)
+                return response
+
             if is_multi_relevant and self.config.search_mode == "fanout":
                 search_result = run_fanout_multi_relevant_search(
                     querier_peer_id=event.user_id,
@@ -884,6 +1179,26 @@ class ZeroRAGNetwork:
                 self.search_profile["max_search_seconds"],
                 elapsed,
             )
+        # Before the found doc is stored below, which would make the querier a holder.
+        note_holder_coverage(
+            comparison_counts,
+            holder_peer_ids=self._relevant_holder_peer_ids(
+                event.user_id,
+                available_relevant_doc_ids if is_multi_relevant else (event.clicked_doc_id,),
+            ),
+            queried_peer_ids=search_result.queried_peer_ids,
+            ranked_holders=ranked_holders,
+        )
+        graph_update_comparisons = 0
+        if not is_multi_relevant and search_result.result_symbol == "+":
+            # Successful retrieval is the only path by which a queried doc spreads.
+            # Stored before logging so the graph work it causes is charged to this
+            # query; it does not depend on the overlay update below.
+            querier_index = self.peers[event.user_id].owned_doc_catalog
+            before = querier_index.maintenance_comparisons
+            self._store_clicked_doc(event.user_id, event.clicked_doc_id)
+            graph_update_comparisons = querier_index.maintenance_comparisons - before
+
         metrics.log_query(
             QueryLog(
                 event_index=event.event_index,
@@ -901,6 +1216,7 @@ class ZeroRAGNetwork:
                 routed_query_memory_comparisons=(
                     comparison_counts.routed_query_memory_comparisons
                 ),
+                start_key_cache_comparisons=comparison_counts.start_key_cache_comparisons,
                 total_vector_comparisons=comparison_counts.total_vector_comparisons,
                 routed_query_memory_hash_dot_products=(
                     comparison_counts.routed_query_memory_hash_dot_products
@@ -912,6 +1228,10 @@ class ZeroRAGNetwork:
                     comparison_counts.document_index_hash_dot_products
                 ),
                 total_hash_dot_products=comparison_counts.total_hash_dot_products,
+                graph_update_comparisons=graph_update_comparisons,
+                **{name: getattr(comparison_counts, name) for name in USAGE_FIELDS},
+                **{name: getattr(comparison_counts, name) for name in CONCENTRATION_FIELDS},
+                **{name: list(getattr(comparison_counts, name)) for name in RANK_FIELDS},
                 relevant_doc_count=len(relevant_doc_ids) if is_multi_relevant else 0,
                 available_relevant_doc_count=(
                     len(available_relevant_doc_ids) if is_multi_relevant else 0
@@ -955,10 +1275,6 @@ class ZeroRAGNetwork:
             and connect_peer_id != event.user_id
         ):
             self.add_connection(event.user_id, connect_peer_id)
-
-        if not is_multi_relevant and search_result.result_symbol == "+":
-            # Successful retrieval is the only path by which a queried doc spreads.
-            self._store_clicked_doc(event.user_id, event.clicked_doc_id)
 
 
 # Backward-compatible import name for existing Slurm scripts, tests, and notebooks.

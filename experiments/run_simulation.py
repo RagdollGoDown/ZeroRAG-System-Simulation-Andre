@@ -18,6 +18,12 @@ import uuid
 from datetime import datetime, timezone
 from pathlib import Path
 
+# Each hop scores small matrices (a peer's ~10^3 docs); BLAS spreading such a
+# matvec over every core is ~250x slower than 8 threads on a 70-core node
+# (2000x768: 6.9 ms vs 0.03 ms). Set before numpy loads; callers can override.
+for _var in ("OMP_NUM_THREADS", "OPENBLAS_NUM_THREADS", "MKL_NUM_THREADS"):
+    os.environ.setdefault(_var, "8")
+
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
 
 from src.path_defaults import default_experiments_registry  # noqa: E402
@@ -73,6 +79,8 @@ from src.scenarios import (  # noqa: E402  (sys.path mutation above is intention
     RUNTIME_SEARCHABLE_SCENARIOS,
     SEEDED_SCENARIOS,
     SYNTHETIC_SUPPORTED_SCENARIOS,
+    TRIPCLICK_SUPPORTED_SCENARIOS,
+    UNIFORM_SUPPORTED_SCENARIOS,
 )
 
 
@@ -205,7 +213,7 @@ def _default_seeded_peer_docs_path(*, dataset: str, amazon_category: str | None)
 
 
 # Datasets with a qid -> relevant doc ids file for retrieval_mode=multi_relevant.
-MULTI_RELEVANT_DATASETS = frozenset({"amazon", "synthetic"})
+MULTI_RELEVANT_DATASETS = frozenset({"amazon", "synthetic", "tripclick", "uniform"})
 
 
 def _default_relevant_docs_by_qid_path(*, dataset: str, amazon_category: str | None) -> Path | None:
@@ -215,6 +223,37 @@ def _default_relevant_docs_by_qid_path(*, dataset: str, amazon_category: str | N
     from src.dataset import RELEVANT_DOC_IDS_BY_QID_FILENAME
 
     return resolve_dataset_dir(dataset, amazon_category) / RELEVANT_DOC_IDS_BY_QID_FILENAME
+
+
+# Datasets whose inputs all come from one precompute_<dataset>.py output dir,
+# chosen with --<dataset>-dir.
+PRECOMPUTED_DIR_DATASETS = ("tripclick", "uniform")
+
+
+def _apply_precomputed_default_paths(args: argparse.Namespace) -> None:
+    """Fill unset input paths from the precompute_<dataset>.py output dir.
+
+    Explicit ``--metadata``/``--searchable-queries``/... flags still win. The
+    randomized trace is the default; for TripClick, pass ``--metadata
+    <dir>/events_log_order.csv.gz`` to replay events in TripClick log order.
+    """
+
+    from src.data_root import resolve_dataset_dir
+    from src.dataset import RELEVANT_DOC_IDS_BY_QID_FILENAME
+
+    chosen_dir = getattr(args, f"{args.dataset}_dir")
+    dataset_dir = Path(chosen_dir) if chosen_dir else resolve_dataset_dir(args.dataset)
+    defaults = {
+        "metadata": dataset_dir / "metadata_seeded_randomized.csv.gz",
+        "searchable_queries": dataset_dir / "seeded_searchable_queries.csv.gz",
+        "embedding_manifest": dataset_dir / "embeddings" / "manifest.json",
+        "seeded_peer_docs": dataset_dir / "peer_future_doc_ids.json.gz",
+        "relevant_docs_by_qid": dataset_dir / RELEVANT_DOC_IDS_BY_QID_FILENAME,
+    }
+    for name, path in defaults.items():
+        if getattr(args, name) is None:
+            setattr(args, name, str(path))
+    print(f"[{args.dataset}] inputs from {dataset_dir}")
 
 
 def _git_commit_or_none() -> str | None:
@@ -526,7 +565,7 @@ def main() -> None:
         "seeded_fixed_inventory",
         "seeded_randomized_timeline",
     )
-    dataset_choices = ("aol", "amazon", "mind", "synthetic", "pubmedqa")
+    dataset_choices = ("aol", "amazon", "mind", "synthetic", "pubmedqa", "tripclick", "uniform")
     amazon_category_choices = tuple(sorted(AMAZON_CATEGORY_SPECS))
 
     parser = argparse.ArgumentParser(description="Run the ZeroRAG simulation")
@@ -548,6 +587,22 @@ def main() -> None:
         choices=amazon_category_choices,
         default=os.environ.get("LOW_COORD_DHT_AMAZON_CATEGORY", "cell_phones"),
         help="Amazon benchmark category (only used when --dataset=amazon)",
+    )
+    parser.add_argument(
+        "--tripclick-dir",
+        default=None,
+        help=(
+            "Output dir of precompute_tripclick.py (only used when --dataset=tripclick); "
+            "defaults to the resolved tripclick dataset dir"
+        ),
+    )
+    parser.add_argument(
+        "--uniform-dir",
+        default=None,
+        help=(
+            "Output dir of precompute_uniform.py (only used when --dataset=uniform); "
+            "defaults to the resolved uniform dataset dir"
+        ),
     )
     parser.add_argument(
         "--metadata",
@@ -583,6 +638,27 @@ def main() -> None:
     )
     parser.add_argument("--random-seed", type=int, default=42)
     parser.add_argument(
+        "--advertisement-size",
+        type=int,
+        default=0,
+        help=(
+            "Documents each peer advertises to its neighbors (k-medoids of its docs); "
+            "neighbors score a query against these only. 0 = every owned doc"
+        ),
+    )
+    parser.add_argument(
+        "--advertisement-refresh-fraction",
+        type=float,
+        default=0.1,
+        help="Recompute a peer's advertisements once its changed docs exceed this fraction",
+    )
+    parser.add_argument(
+        "--advertisement-kmeans-iters",
+        type=int,
+        default=20,
+        help="Spherical k-means iterations when choosing advertisements",
+    )
+    parser.add_argument(
         "--max-routed-queries",
         type=int,
         default=1000,
@@ -611,12 +687,6 @@ def main() -> None:
         type=int,
         default=40,
         help="Routed queries kept per bucket (LRU) for catapult_buckets",
-    )
-    parser.add_argument(
-        "--catapult-lsh-seed",
-        type=int,
-        default=42,
-        help="Seed for the catapult_buckets LSH hyperplanes",
     )
     parser.add_argument(
         "--document-index",
@@ -657,12 +727,14 @@ def main() -> None:
     )
     parser.add_argument(
         "--start-key-cache",
-        choices=("none", "catapult_buckets"),
+        choices=("none", "catapult_buckets", "per_peer", "per_peer_nearest"),
         default="none",
         help=(
             "Per-peer cache of other peers' search results, sent back to them as "
-            "search starting points: off ('none') or Catapult LSH buckets "
-            "('catapult_buckets', needs catapultpy and --local-hit-mode search)"
+            "search starting points: off ('none'), Catapult LSH buckets keyed by "
+            "query ('catapult_buckets', needs catapultpy), the docs most recently "
+            "returned by the queried peer ('per_peer'), or those of its returned docs "
+            "closest to the query ('per_peer_nearest'); needs --local-hit-mode search"
         ),
     )
     parser.add_argument(
@@ -675,7 +747,10 @@ def main() -> None:
         "--start-key-bucket-capacity",
         type=int,
         default=100,
-        help="(peer, doc) pairs kept per start-key cache bucket (LRU)",
+        help=(
+            "(peer, doc) pairs kept per start-key cache bucket with catapult_buckets, "
+            "or per peer with per_peer (LRU)"
+        ),
     )
     parser.add_argument(
         "--start-key-record-k",
@@ -912,6 +987,18 @@ def main() -> None:
             f"got --scenario={args.scenario}. PubMedQA events use synthetic timestamps "
             "so chronological scenarios do not apply."
         )
+    if args.dataset == "tripclick" and args.scenario not in TRIPCLICK_SUPPORTED_SCENARIOS:
+        raise SystemExit(
+            f"TripClick dataset only supports scenarios {sorted(TRIPCLICK_SUPPORTED_SCENARIOS)}; "
+            f"got --scenario={args.scenario}. Peers get a precomputed inventory and the "
+            "trace order is synthetic."
+        )
+    if args.dataset == "uniform" and args.scenario not in UNIFORM_SUPPORTED_SCENARIOS:
+        raise SystemExit(
+            f"Uniform dataset only supports scenarios {sorted(UNIFORM_SUPPORTED_SCENARIOS)}; "
+            f"got --scenario={args.scenario}. Peers get a precomputed inventory and the "
+            "trace order is synthetic."
+        )
     if args.execution_mode == "epoch_parallel":
         if args.churn_mode != "none" or args.churn_schedule:
             raise SystemExit("churn ablations require --execution-mode=sequential")
@@ -952,6 +1039,15 @@ def main() -> None:
             "[pubmedqa] aliasing scenario seeded_fixed_inventory -> "
             "seeded_randomized_timeline (synthetic trace has no real timeline)"
         )
+
+    if args.dataset in PRECOMPUTED_DIR_DATASETS and args.scenario == "seeded_fixed_inventory":
+        args.scenario = "seeded_randomized_timeline"
+        print(
+            f"[{args.dataset}] aliasing scenario seeded_fixed_inventory -> "
+            "seeded_randomized_timeline (synthetic trace has no real timeline)"
+        )
+    if args.dataset in PRECOMPUTED_DIR_DATASETS:
+        _apply_precomputed_default_paths(args)
 
     amazon_category = args.amazon_category if args.dataset == "amazon" else None
     retrieval_mode = args.retrieval_mode
@@ -1075,10 +1171,12 @@ def main() -> None:
         metrics_window=args.metrics_window,
         random_seed=args.random_seed,
         max_routed_queries=args.max_routed_queries,
+        advertisement_size=args.advertisement_size,
+        advertisement_refresh_fraction=args.advertisement_refresh_fraction,
+        advertisement_kmeans_iters=args.advertisement_kmeans_iters,
         routed_query_memory=args.routed_query_memory,
         catapult_num_hash=args.catapult_num_hash,
         catapult_bucket_capacity=args.catapult_bucket_capacity,
-        catapult_lsh_seed=args.catapult_lsh_seed,
         document_index=args.document_index,
         search_budget=args.search_budget,
         local_hit_mode=args.local_hit_mode,
@@ -1275,10 +1373,12 @@ def main() -> None:
             "metrics_window": config.metrics_window,
             "random_seed": config.random_seed,
             "max_routed_queries": config.max_routed_queries,
+            "advertisement_size": config.advertisement_size,
+            "advertisement_refresh_fraction": config.advertisement_refresh_fraction,
+            "advertisement_kmeans_iters": config.advertisement_kmeans_iters,
             "routed_query_memory": config.routed_query_memory,
             "catapult_num_hash": config.catapult_num_hash,
             "catapult_bucket_capacity": config.catapult_bucket_capacity,
-            "catapult_lsh_seed": config.catapult_lsh_seed,
             "document_index": config.document_index,
             "search_budget": config.search_budget,
             "local_hit_mode": config.local_hit_mode,
@@ -1324,6 +1424,18 @@ def main() -> None:
     }
     if seeded_stats is not None:
         run_manifest["seeded_stats"] = seeded_stats
+    graph_maintenance_stats = network.graph_maintenance_stats()
+    if graph_maintenance_stats is not None:
+        run_manifest["graph_maintenance_stats"] = graph_maintenance_stats
+    routed_query_memory_fill = network.routed_query_memory_fill_stats()
+    if routed_query_memory_fill is not None:
+        run_manifest["routed_query_memory_fill"] = routed_query_memory_fill
+    bucket_usage_stats = network.bucket_usage_stats()
+    if bucket_usage_stats is not None:
+        run_manifest["bucket_usage"] = bucket_usage_stats
+    advertisement_stats = network.advertisement_stats()
+    if advertisement_stats is not None:
+        run_manifest["advertisement_stats"] = advertisement_stats
     (output_dir / "run_manifest.json").write_text(
         json.dumps(run_manifest, indent=2, default=str), encoding="utf-8"
     )

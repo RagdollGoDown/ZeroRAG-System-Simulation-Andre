@@ -2,9 +2,14 @@ from __future__ import annotations
 
 from collections import OrderedDict, deque
 from dataclasses import dataclass, field
-from typing import Callable, Collection, Protocol, Sequence
+from typing import TYPE_CHECKING, Callable, Collection, Protocol, Sequence
 
 import numpy as np
+
+from src.referral_concentration import note_response_referrals
+
+if TYPE_CHECKING:
+    from src.advertisements import AdvertisementSet
 
 
 class DocumentIndex(Protocol):
@@ -21,6 +26,8 @@ class DocumentIndex(Protocol):
     """
 
     size: int
+    # Comparisons spent inserting/removing docs so far (0 for an exact scan).
+    maintenance_comparisons: int
 
     def upsert(self, doc_id: str, embedding: np.ndarray) -> None: ...
 
@@ -53,6 +60,9 @@ class DocumentIndex(Protocol):
 @dataclass(slots=True)
 class DocumentCatalog:
     """Exact-scan ``DocumentIndex`` over a dense, growable vector matrix."""
+
+    # Inserting into an exact scan compares nothing (see the graph index).
+    maintenance_comparisons = 0
 
     doc_ids: list[str] = field(default_factory=list)
     row_by_doc_id: dict[str, int] = field(default_factory=dict)
@@ -157,18 +167,57 @@ class VectorComparisonCounts:
 
     The ``*_hash_dot_products`` counters hold LSH hashing cost, kept apart from
     the comparisons: one hash is ``num_hash`` hyperplane dot products of the
-    embedding dimension. Peers share their hyperplanes (one seed), so the query
-    is hashed once and its signature travels with it: the routed-query memory
-    and the start-key cache are each charged one hash per query, however many
-    peers look the query up. A graph with catapults hashes on every search.
+    embedding dimension. Peers are not assumed to share hyperplanes, so each
+    peer hashes with its own: the routed-query memory is charged one hash per
+    peer that looks the query up, and a graph with catapults one per search.
+    The start-key cache lives on the querier alone, so it is charged one hash
+    per query.
+
+    The usage counters below are not vector work and enter no total. A graph
+    search "used catapults" when a result descends from a catapult or from a
+    start key the querier sent (Catapult's ``used_catapults`` does not tell the
+    two apart), so read it per variant: catapults only, or start keys only.
     """
 
     local_doc_vector_comparisons: int = 0
     neighbor_doc_vector_comparisons: int = 0
     routed_query_memory_comparisons: int = 0
     routed_query_memory_hash_dot_products: int = 0
+    start_key_cache_comparisons: int = 0
     start_key_cache_hash_dot_products: int = 0
     document_index_hash_dot_products: int = 0
+    # Graph searches of a queried peer's own docs, and how many used a catapult/start key.
+    local_graph_searches: int = 0
+    local_graph_searches_used_catapults: int = 0
+    # Start-key cache: lookups for a queried peer, lookups that had keys, keys sent,
+    # and sent keys that ended up in that peer's top-k.
+    start_key_lookups: int = 0
+    start_key_hits: int = 0
+    start_keys_sent: int = 0
+    start_keys_in_results: int = 0
+    # Referral concentration (see src/referral_concentration.py), not vector work.
+    # Per response: responses that ranked referrals, referrals returned, those
+    # from the routed-query memory, responses whose top referral came from it,
+    # raw memory matches and repeats of a peer among them, and the best-memory
+    # minus best-advertisement similarity.
+    referral_responses: int = 0
+    referrals_returned: int = 0
+    routed_query_referrals: int = 0
+    responses_top_referral_routed_query: int = 0
+    routed_query_candidates: int = 0
+    routed_query_candidate_repeats: int = 0
+    responses_with_both_sources: int = 0
+    top_similarity_gap_sum: float = 0.0
+    # Per walk: referrals to peers already queried, and
+    # peers holding a relevant doc (active, not the querier) and how many were queried.
+    referrals_to_queried_peers: int = 0
+    relevant_holders: int = 0
+    relevant_holders_reached: int = 0
+    # Per relevant-doc rank (0 = most similar to the query): referrals received
+    # naming a holder of that doc, its holders, and how many were queried.
+    referrals_by_relevant_rank: list[int] = field(default_factory=list)
+    holders_by_relevant_rank: list[int] = field(default_factory=list)
+    holders_reached_by_relevant_rank: list[int] = field(default_factory=list)
 
     @property
     def doc_vector_comparisons(self) -> int:
@@ -176,7 +225,11 @@ class VectorComparisonCounts:
 
     @property
     def total_vector_comparisons(self) -> int:
-        return self.doc_vector_comparisons + self.routed_query_memory_comparisons
+        return (
+            self.doc_vector_comparisons
+            + self.routed_query_memory_comparisons
+            + self.start_key_cache_comparisons
+        )
 
     @property
     def total_hash_dot_products(self) -> int:
@@ -244,7 +297,7 @@ class RoutedQueryMemory(Protocol):
     Implementations decide how candidates are found (exact scan, LSH buckets,
     ...) and must count every vector comparison they perform in
     ``comparison_counts.routed_query_memory_comparisons``, and any LSH hashing
-    in ``routed_query_memory_hash_dot_products`` (once per query).
+    in ``routed_query_memory_hash_dot_products`` (on every lookup).
     """
 
     def referrals(
@@ -291,6 +344,18 @@ class LinearRoutedQueryMemory:
 
     max_entries: int = 1000
     entries: list[RoutedQuery] = field(default_factory=list)
+    # Fill counters for the run summary: queries recorded, and entries dropped
+    # because the memory was full.
+    inserts: int = 0
+    evictions: int = 0
+
+    @property
+    def capacity(self) -> int | None:
+        return self.max_entries if self.max_entries > 0 else None
+
+    @property
+    def entry_count(self) -> int:
+        return len(self.entries)
 
     def referrals(
         self,
@@ -320,7 +385,9 @@ class LinearRoutedQueryMemory:
 
     def record(self, routed_query: RoutedQuery) -> None:
         self.entries.append(routed_query)
+        self.inserts += 1
         if self.max_entries > 0 and len(self.entries) > self.max_entries:
+            self.evictions += len(self.entries) - self.max_entries
             self.entries = self.entries[-self.max_entries :]
 
 
@@ -336,6 +403,8 @@ class Peer:
     connections: deque[int] = field(default_factory=deque)
     routed_query_memory: RoutedQueryMemory | None = None
     start_key_cache: StartKeyCache | None = None
+    # Capped advertisements neighbors score; None scores every owned document.
+    advertisements: AdvertisementSet | None = None
     query_counter: int = 0
 
     def __post_init__(self) -> None:
@@ -364,17 +433,24 @@ class Peer:
             self.owned_doc_catalog.upsert(doc_id, vector)
             self.fifo_order[doc_id] = None
             self.fifo_order.move_to_end(doc_id)
+            self._note_advertisement_change()
             return None
 
         self.owned_docs[doc_id] = vector
         self.owned_doc_catalog.upsert(doc_id, vector)
         self.fifo_order[doc_id] = None
+        self._note_advertisement_change()
         if self.max_owned_docs > 0 and len(self.owned_docs) > self.max_owned_docs:
             evicted_doc_id, _ = self.fifo_order.popitem(last=False)
             del self.owned_docs[evicted_doc_id]
             self.owned_doc_catalog.remove(evicted_doc_id)
+            self._note_advertisement_change()
             return evicted_doc_id
         return None
+
+    def _note_advertisement_change(self) -> None:
+        if self.advertisements is not None:
+            self.advertisements.note_change()
 
     def add_owned_doc_id(self, doc_id: str) -> None:
         """Record ownership without indexing a vector (id-only random-walk probes)."""
@@ -386,6 +462,8 @@ class Peer:
         self.owned_docs.clear()
         self.owned_doc_catalog.clear()
         self.fifo_order.clear()
+        if self.advertisements is not None:
+            self.advertisements.invalidate()
 
     def add_connection(self, neighbor_id: int) -> int | None:
         if neighbor_id == self.peer_id or neighbor_id in self.connections:
@@ -411,6 +489,15 @@ class Peer:
         comparison_counts: VectorComparisonCounts | None = None,
         start_keys: list[str] | None = None,
     ) -> Referral | None:
+        """Score this peer for a neighbor: its advertisements if capped, else every doc."""
+        if self.advertisements is not None:
+            return self.advertisements.best_referral(
+                owned_docs=self.owned_docs,
+                peer_id=self.peer_id,
+                query_embedding=query_embedding,
+                source=source,
+                comparison_counts=comparison_counts,
+            )
         return self.owned_doc_catalog.best_referral(
             peer_id=self.peer_id,
             query_embedding=query_embedding,
@@ -554,6 +641,14 @@ class Peer:
             limit=referral_limit,
             exclude_peer_id=original_peer_id,
         )
+        if comparison_counts is not None:
+            note_response_referrals(
+                comparison_counts,
+                referrals=referrals,
+                advertisement_referrals=replica_referrals,
+                routed_referrals=routed_referrals,
+                exclude_peer_id=original_peer_id,
+            )
         suggested_peer_id = referrals[0].peer_id if referrals else None
         routed_query = None
         if use_routed_query_memory:

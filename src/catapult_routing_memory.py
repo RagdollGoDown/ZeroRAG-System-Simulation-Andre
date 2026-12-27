@@ -13,11 +13,12 @@ does not apply. Query embeddings are read from the shared dataset table, both
 to hash a recorded query and to score candidates.
 
 Each candidate scored counts one routed-query-memory comparison. The hash is
-counted apart, in ``routed_query_memory_hash_dot_products``, once per query:
-every peer uses the same hyperplanes, so the querier's signature can travel
-with the query. ``record`` re-hashes the query today but charges nothing,
-since it hashes a query that was already charged. Routing only uses a
-referral's peer and similarity, so ``closest_doc_id`` is left empty.
+counted apart, in ``routed_query_memory_hash_dot_products``, on every lookup:
+peers are not assumed to share hyperplanes, so a querier's signature is no use
+to another peer and each peer the query reaches hashes it itself. ``record``
+re-hashes the query today but charges nothing, since the peer records a query
+right after looking it up and can reuse that lookup's hash. Routing only uses
+a referral's peer and similarity, so ``closest_doc_id`` is left empty.
 
 Requires the ``catapultpy`` bindings (``maturin develop`` in
 ``catapult/bindings``); the import is deferred so the default linear memory
@@ -34,7 +35,14 @@ from src.peer import Referral, RoutedQuery, VectorComparisonCounts
 
 
 class CatapultBucketRoutedQueryMemory:
-    __slots__ = ("_starter", "_resolve_query_embedding", "_num_hash")
+    __slots__ = (
+        "_starter",
+        "_resolve_query_embedding",
+        "_num_hash",
+        "_bucket_capacity",
+        "bucket_traffic",
+        "inserts",
+    )
 
     def __init__(
         self,
@@ -44,12 +52,35 @@ class CatapultBucketRoutedQueryMemory:
         num_hash: int = 8,
         bucket_capacity: int = 40,
         seed: int = 42,
+        bucket_traffic=None,
     ) -> None:
         from catapultpy import PairEngineStarter
 
         self._starter = PairEngineStarter(num_hash, bucket_capacity, dim, seed=seed)
         self._resolve_query_embedding = resolve_query_embedding
         self._num_hash = num_hash
+        self._bucket_capacity = bucket_capacity
+        # Optional src.bucket_usage.BucketTraffic: lookups/insertions per bucket.
+        self.bucket_traffic = bucket_traffic
+        # Routed queries recorded; inserts - entry_count were evicted, or were
+        # repeats of a pair already cached (an LRU bucket keeps one copy).
+        self.inserts = 0
+
+    @property
+    def capacity(self) -> int:
+        """Most routed queries this memory can hold: every bucket full."""
+        return (2**self._num_hash) * self._bucket_capacity
+
+    @property
+    def entry_count(self) -> int:
+        return len(self._starter.entries())
+
+    def bucket_sizes(self) -> list[int]:
+        """Routed queries currently cached in each bucket."""
+        return [
+            len(self._starter.catapults_in_bucket(signature))
+            for signature in range(self._starter.num_buckets)
+        ]
 
     @property
     def entries(self) -> list[RoutedQuery]:
@@ -79,10 +110,11 @@ class CatapultBucketRoutedQueryMemory:
     ) -> list[Referral]:
         referrals: list[Referral] = []
         if comparison_counts is not None:
-            comparison_counts.charge_query_hash(
-                "routed_query_memory_hash_dot_products", self._num_hash
-            )
-        for query_index, original_peer_id in self._select(query_embedding).catapults:
+            comparison_counts.routed_query_memory_hash_dot_products += self._num_hash
+        selection = self._select(query_embedding)
+        if self.bucket_traffic is not None:
+            self.bucket_traffic.lookup(selection.signature)
+        for query_index, original_peer_id in selection.catapults:
             if comparison_counts is not None:
                 comparison_counts.routed_query_memory_comparisons += 1
             stored_embedding = resolve_query_embedding(query_index)
@@ -103,6 +135,9 @@ class CatapultBucketRoutedQueryMemory:
         signature = self._select(
             self._resolve_query_embedding(routed_query.query_index)
         ).signature
+        if self.bucket_traffic is not None:
+            self.bucket_traffic.insert(signature)
+        self.inserts += 1
         self._starter.new_catapult(
             signature, routed_query.query_index, routed_query.original_peer_id
         )

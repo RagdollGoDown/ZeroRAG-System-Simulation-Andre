@@ -81,7 +81,7 @@ class CatapultBucketRoutedQueryMemoryTests(unittest.TestCase):
         self.assertEqual(self._referrals(memory, self.embeddings[2], counts), [])
         self.assertEqual(counts.routed_query_memory_comparisons, 0)
 
-    def test_query_hash_is_charged_once_per_query(self) -> None:
+    def test_query_hash_is_charged_once_per_peer_lookup(self) -> None:
         first_peer_memory = self.make_memory()
         second_peer_memory = self.make_memory()
         first_peer_memory.record(self._routed(0, original_peer_id=7))
@@ -91,9 +91,10 @@ class CatapultBucketRoutedQueryMemoryTests(unittest.TestCase):
         self._referrals(second_peer_memory, self.embeddings[1], counts)
         second_peer_memory.record(self._routed(1, original_peer_id=7))
 
-        # One hash of num_hash = 8 dot products, however many peers look it up.
-        self.assertEqual(counts.routed_query_memory_hash_dot_products, 8)
-        self.assertEqual(counts.total_hash_dot_products, 8)
+        # Each peer hashes with its own hyperplanes: num_hash = 8 dot products
+        # per lookup; recording reuses the lookup's hash and costs nothing.
+        self.assertEqual(counts.routed_query_memory_hash_dot_products, 16)
+        self.assertEqual(counts.total_hash_dot_products, 16)
         self.assertEqual(counts.total_vector_comparisons, 1)
 
     def test_full_bucket_evicts_least_recently_recorded_query(self) -> None:
