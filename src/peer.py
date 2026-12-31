@@ -2,7 +2,7 @@ from __future__ import annotations
 
 from collections import OrderedDict, deque
 from dataclasses import dataclass, field
-from typing import TYPE_CHECKING, Callable, Collection, Protocol, Sequence
+from typing import TYPE_CHECKING, Callable, Collection, Protocol
 
 import numpy as np
 
@@ -12,57 +12,9 @@ if TYPE_CHECKING:
     from src.advertisements import AdvertisementSet
 
 
-class DocumentIndex(Protocol):
-    """Per-peer store of owned document vectors that answers nearest-document lookups.
-
-    Implementations (exact scan, proximity graph, ...) must add every vector
-    comparison a lookup performs to
-    ``comparison_counts.neighbor_doc_vector_comparisons`` for ``best_referral``
-    (a neighbor's docs) and ``comparison_counts.local_doc_vector_comparisons``
-    for ``top_k`` (the peer searching its own docs).
-
-    ``start_keys`` are doc ids a caller suggests as search starting points.
-    Implementations may ignore them, and must skip ids they do not hold.
-    """
-
-    size: int
-    # Comparisons spent inserting/removing docs so far (0 for an exact scan).
-    maintenance_comparisons: int
-
-    def upsert(self, doc_id: str, embedding: np.ndarray) -> None: ...
-
-    def remove(self, doc_id: str) -> None: ...
-
-    def clear(self) -> None: ...
-
-    def best_referral(
-        self,
-        *,
-        peer_id: int,
-        query_embedding: np.ndarray,
-        source: str,
-        comparison_counts: VectorComparisonCounts | None = None,
-        start_keys: list[str] | None = None,
-    ) -> Referral | None: ...
-
-    def top_k(
-        self,
-        query_embedding: np.ndarray,
-        *,
-        k: int,
-        start_keys: list[str] | None = None,
-        comparison_counts: VectorComparisonCounts | None = None,
-    ) -> list[tuple[str, float]]:
-        """The ``k`` docs most similar to the query, closest first, as ``(doc_id, similarity)``."""
-        ...
-
-
 @dataclass(slots=True)
 class DocumentCatalog:
-    """Exact-scan ``DocumentIndex`` over a dense, growable vector matrix."""
-
-    # Inserting into an exact scan compares nothing (see the graph index).
-    maintenance_comparisons = 0
+    """A peer's owned document vectors in a dense, growable matrix, searched by exact scan."""
 
     doc_ids: list[str] = field(default_factory=list)
     row_by_doc_id: dict[str, int] = field(default_factory=dict)
@@ -90,9 +42,7 @@ class DocumentCatalog:
         query_embedding: np.ndarray,
         source: str,
         comparison_counts: VectorComparisonCounts | None = None,
-        start_keys: list[str] | None = None,
     ) -> Referral | None:
-        # An exact scan compares every document, so start_keys are not needed.
         if comparison_counts is not None:
             comparison_counts.neighbor_doc_vector_comparisons += self.size
         if self.size == 0:
@@ -111,10 +61,8 @@ class DocumentCatalog:
         query_embedding: np.ndarray,
         *,
         k: int,
-        start_keys: list[str] | None = None,
         comparison_counts: VectorComparisonCounts | None = None,
     ) -> list[tuple[str, float]]:
-        # An exact scan compares every document, so start_keys are not needed.
         if k <= 0:
             raise ValueError("k must be positive")
         if comparison_counts is not None:
@@ -169,32 +117,13 @@ class VectorComparisonCounts:
     the comparisons: one hash is ``num_hash`` hyperplane dot products of the
     embedding dimension. Peers are not assumed to share hyperplanes, so each
     peer hashes with its own: the routed-query memory is charged one hash per
-    peer that looks the query up, and a graph with catapults one per search.
-    The start-key cache lives on the querier alone, so it is charged one hash
-    per query.
-
-    The usage counters below are not vector work and enter no total. A graph
-    search "used catapults" when a result descends from a catapult or from a
-    start key the querier sent (Catapult's ``used_catapults`` does not tell the
-    two apart), so read it per variant: catapults only, or start keys only.
+    peer that looks the query up.
     """
 
     local_doc_vector_comparisons: int = 0
     neighbor_doc_vector_comparisons: int = 0
     routed_query_memory_comparisons: int = 0
     routed_query_memory_hash_dot_products: int = 0
-    start_key_cache_comparisons: int = 0
-    start_key_cache_hash_dot_products: int = 0
-    document_index_hash_dot_products: int = 0
-    # Graph searches of a queried peer's own docs, and how many used a catapult/start key.
-    local_graph_searches: int = 0
-    local_graph_searches_used_catapults: int = 0
-    # Start-key cache: lookups for a queried peer, lookups that had keys, keys sent,
-    # and sent keys that ended up in that peer's top-k.
-    start_key_lookups: int = 0
-    start_key_hits: int = 0
-    start_keys_sent: int = 0
-    start_keys_in_results: int = 0
     # Referral concentration (see src/referral_concentration.py), not vector work.
     # Per response: responses that ranked referrals, referrals returned, those
     # from the routed-query memory, responses whose top referral came from it,
@@ -225,24 +154,11 @@ class VectorComparisonCounts:
 
     @property
     def total_vector_comparisons(self) -> int:
-        return (
-            self.doc_vector_comparisons
-            + self.routed_query_memory_comparisons
-            + self.start_key_cache_comparisons
-        )
+        return self.doc_vector_comparisons + self.routed_query_memory_comparisons
 
     @property
     def total_hash_dot_products(self) -> int:
-        return (
-            self.routed_query_memory_hash_dot_products
-            + self.start_key_cache_hash_dot_products
-            + self.document_index_hash_dot_products
-        )
-
-    def charge_query_hash(self, field_name: str, num_hash: int) -> None:
-        """Charge one hash of this query to ``field_name``, only the first time."""
-        if getattr(self, field_name) == 0:
-            setattr(self, field_name, num_hash)
+        return self.routed_query_memory_hash_dot_products
 
 
 @dataclass(slots=True)
@@ -281,8 +197,6 @@ class PeerResponse:
     found_relevant_doc_ids: tuple[str, ...] = ()
     # Top-k owned docs from a local search, closest first; empty when no search ran.
     searched_doc_ids: tuple[str, ...] = ()
-    # Similarity of each searched doc to the query, aligned with searched_doc_ids.
-    searched_doc_similarities: tuple[float, ...] = ()
 
 
 @dataclass(slots=True)
@@ -310,29 +224,6 @@ class RoutedQueryMemory(Protocol):
     ) -> list[Referral]: ...
 
     def record(self, routed_query: RoutedQuery) -> None: ...
-
-
-class StartKeyCache(Protocol):
-    """A querying peer's memory of what other peers' local searches returned.
-
-    Used with local search on hops: before querying ``peer_id`` the originating
-    peer asks for doc ids of ``peer_id`` to start that peer's search from. Once
-    the whole search is over it records the query's final results
-    (``SearchResult.ranked_results``: every peer's local search merged, closest
-    first, as ``(peer_id, doc_id)`` pairs).
-    """
-
-    def start_keys(
-        self,
-        query_embedding: np.ndarray,
-        peer_id: int,
-        *,
-        comparison_counts: VectorComparisonCounts | None = None,
-    ) -> list[str] | None: ...
-
-    def record(
-        self, query_embedding: np.ndarray, results: Sequence[tuple[int, str]]
-    ) -> None: ...
 
 
 @dataclass(slots=True)
@@ -398,11 +289,10 @@ class Peer:
     max_routed_queries: int = 1000
     max_owned_docs: int = 0
     owned_docs: dict[str, np.ndarray] = field(default_factory=dict)
-    owned_doc_catalog: DocumentIndex = field(default_factory=DocumentCatalog)
+    owned_doc_catalog: DocumentCatalog = field(default_factory=DocumentCatalog)
     fifo_order: OrderedDict[str, None] = field(default_factory=OrderedDict)
     connections: deque[int] = field(default_factory=deque)
     routed_query_memory: RoutedQueryMemory | None = None
-    start_key_cache: StartKeyCache | None = None
     # Capped advertisements neighbors score; None scores every owned document.
     advertisements: AdvertisementSet | None = None
     query_counter: int = 0
@@ -487,7 +377,6 @@ class Peer:
         *,
         source: str,
         comparison_counts: VectorComparisonCounts | None = None,
-        start_keys: list[str] | None = None,
     ) -> Referral | None:
         """Score this peer for a neighbor: its advertisements if capped, else every doc."""
         if self.advertisements is not None:
@@ -503,7 +392,6 @@ class Peer:
             query_embedding=query_embedding,
             source=source,
             comparison_counts=comparison_counts,
-            start_keys=start_keys,
         )
 
     def _best_routed_query_referrals(
@@ -554,7 +442,6 @@ class Peer:
         comparison_counts: VectorComparisonCounts | None = None,
         relevant_doc_ids: frozenset[str] | set[str] | None = None,
         local_search_k: int | None = None,
-        start_keys: list[str] | None = None,
     ) -> PeerResponse:
         computation = self.compute_query_response(
             query_embedding=query_embedding,
@@ -570,7 +457,6 @@ class Peer:
             comparison_counts=comparison_counts,
             relevant_doc_ids=relevant_doc_ids,
             local_search_k=local_search_k,
-            start_keys=start_keys,
         )
         if computation.routed_query is not None:
             self.record_routed_query(computation.routed_query)
@@ -592,20 +478,17 @@ class Peer:
         comparison_counts: VectorComparisonCounts | None = None,
         relevant_doc_ids: frozenset[str] | set[str] | None = None,
         local_search_k: int | None = None,
-        start_keys: list[str] | None = None,
     ) -> PeerQueryComputation:
         """Answer a routed query.
 
         With ``local_search_k=None`` a local hit is an exact id check, counted
         as a scan of every owned doc. Otherwise the peer searches its owned docs
-        for the ``local_search_k`` closest (seeded with ``start_keys``), only
-        docs that search returns count as hits, and the search counts its own
-        comparisons.
+        for the ``local_search_k`` closest, only docs that search returns count
+        as hits, and the search counts its own comparisons.
         """
         found = False
         found_relevant_doc_ids: tuple[str, ...] = ()
         searched_doc_ids: tuple[str, ...] = ()
-        searched_doc_similarities: tuple[float, ...] = ()
         if allow_local_hit:
             if local_search_k is None:
                 if comparison_counts is not None:
@@ -616,11 +499,9 @@ class Peer:
                 searched = self.owned_doc_catalog.top_k(
                     query_embedding,
                     k=local_search_k,
-                    start_keys=start_keys,
                     comparison_counts=comparison_counts,
                 )
                 searched_doc_ids = tuple(doc_id for doc_id, _ in searched)
-                searched_doc_similarities = tuple(similarity for _, similarity in searched)
                 found = target_doc_id in searched_doc_ids
                 hit_doc_ids = searched_doc_ids
             if relevant_doc_ids:
@@ -666,7 +547,6 @@ class Peer:
                 referrals=referrals,
                 found_relevant_doc_ids=found_relevant_doc_ids,
                 searched_doc_ids=searched_doc_ids,
-                searched_doc_similarities=searched_doc_similarities,
             ),
             routed_query=routed_query,
         )

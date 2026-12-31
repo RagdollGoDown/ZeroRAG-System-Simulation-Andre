@@ -456,46 +456,6 @@ class ReplicaOptimizationTests(unittest.TestCase):
         self.assertEqual(counts.routed_query_memory_comparisons, 3)
         self.assertEqual([routed.query_index for routed in memory.recorded], [4])
 
-    def test_peer_delegates_to_injected_document_index(self) -> None:
-        class StubIndex:
-            def __init__(self) -> None:
-                self.size = 0
-                self.upserted: list[str] = []
-                self.removed: list[str] = []
-
-            def upsert(self, doc_id, embedding) -> None:
-                self.upserted.append(doc_id)
-                self.size += 1
-
-            def remove(self, doc_id) -> None:
-                self.removed.append(doc_id)
-                self.size -= 1
-
-            def clear(self) -> None:
-                self.size = 0
-
-            def best_referral(
-                self, *, peer_id, query_embedding, source, comparison_counts=None, start_keys=None
-            ):
-                if comparison_counts is not None:
-                    comparison_counts.neighbor_doc_vector_comparisons += 2
-                return Referral(peer_id=peer_id, closest_doc_id="doc_s", similarity=0.5, source=source)
-
-        index = StubIndex()
-        peer = Peer(peer_id=4, max_owned_docs=1, owned_doc_catalog=index)
-        embedding = np.asarray([1.0, 0.0], dtype=np.float32)
-        peer.add_owned_doc("doc_a", embedding)
-        evicted = peer.add_owned_doc("doc_b", embedding)
-        counts = VectorComparisonCounts()
-        referral = peer.best_owned_doc_referral(
-            embedding, source="replica", comparison_counts=counts
-        )
-
-        self.assertEqual(evicted, "doc_a")
-        self.assertEqual((index.upserted, index.removed), (["doc_a", "doc_b"], ["doc_a"]))
-        self.assertEqual((referral.peer_id, referral.closest_doc_id), (4, "doc_s"))
-        self.assertEqual(counts.neighbor_doc_vector_comparisons, 2)
-
     def test_clear_owned_docs_resets_catalog_to_fresh_state(self) -> None:
         peer = Peer(peer_id=1)
         peer.add_owned_doc("doc_a", np.asarray([1.0, 0.0], dtype=np.float32))
@@ -741,7 +701,7 @@ class ReplicaOptimizationTests(unittest.TestCase):
 
     def test_metrics_tracker_averages_hash_dot_products_apart_from_comparisons(self) -> None:
         metrics = MetricsTracker(output_dir=self.temp_path / "hash_metrics", window_size=10)
-        for index, (routed, start_key, graph) in enumerate(((8, 0, 16), (8, 8, 0))):
+        for index, routed in enumerate((8, 16)):
             metrics.log_query(
                 QueryLog(
                     event_index=index,
@@ -753,19 +713,15 @@ class ReplicaOptimizationTests(unittest.TestCase):
                     termination_reason="cap",
                     total_vector_comparisons=5,
                     routed_query_memory_hash_dot_products=routed,
-                    start_key_cache_hash_dot_products=start_key,
-                    document_index_hash_dot_products=graph,
-                    total_hash_dot_products=routed + start_key + graph,
+                    total_hash_dot_products=routed,
                 )
             )
 
         payload = metrics.finalize()
-        self.assertEqual(payload["overall_avg_routed_query_memory_hash_dot_products"], 8)
-        self.assertEqual(payload["overall_avg_start_key_cache_hash_dot_products"], 4)
-        self.assertEqual(payload["overall_avg_document_index_hash_dot_products"], 8)
-        self.assertEqual(payload["overall_avg_total_hash_dot_products"], 20)
+        self.assertEqual(payload["overall_avg_routed_query_memory_hash_dot_products"], 12)
+        self.assertEqual(payload["overall_avg_total_hash_dot_products"], 12)
         self.assertEqual(payload["overall_avg_total_vector_comparisons"], 5)
-        self.assertEqual(payload["windows"][0]["avg_total_hash_dot_products"], 20)
+        self.assertEqual(payload["windows"][0]["avg_total_hash_dot_products"], 12)
 
     def test_metrics_tracker_window_mode_omits_per_query_log(self) -> None:
         output_dir = self.temp_path / "window_metrics"

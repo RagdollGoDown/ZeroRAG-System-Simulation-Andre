@@ -13,18 +13,14 @@ from src.dataset import QueryEvent
 from src.metrics import (
     CONCENTRATION_FIELDS,
     RANK_FIELDS,
-    USAGE_FIELDS,
     MetricsTracker,
     QueryLog,
 )
 from src.peer import (
-    DocumentCatalog,
-    DocumentIndex,
     Peer,
     PeerResponse,
     Referral,
     RoutedQueryMemory,
-    StartKeyCache,
     VectorComparisonCounts,
 )
 from src.referral_concentration import (
@@ -66,22 +62,10 @@ class SimulationConfig:
     routed_query_memory: str = "linear"
     catapult_num_hash: int = 8
     catapult_bucket_capacity: int = 40
-    document_index: str = "linear"
-    # Beam width of graph document-index searches; top-k searches use at least k.
-    graph_beam_width: int = 8
     # "id": a hop hits if the peer owns the target; "search": only if a top-k
     # search of the peer's docs returns it.
     local_hit_mode: str = "id"
     local_search_k: int = 10
-    # Per-peer cache of other peers' search results, sent back as start keys.
-    start_key_cache: str = "none"
-    start_key_num_hash: int = 8
-    # Pairs kept per LSH bucket (catapult_buckets) or per peer (per_peer).
-    start_key_bucket_capacity: int = 100
-    # Final results recorded per query (closest over all peers); None = local_search_k.
-    start_key_record_k: int | None = None
-    # Start keys sent per query; None sends up to the record count.
-    start_key_max_keys: int | None = None
     # Advertisements neighbors score per peer (k-medoids); 0 scores every owned doc.
     advertisement_size: int = 0
     # Rebuild once changed docs exceed this fraction of the peer's doc count.
@@ -122,18 +106,13 @@ class SimulationConfig:
             raise ValueError("external_acquisition_probability must be between 0 and 1")
         if self.routed_query_memory not in {"linear", "catapult_buckets"}:
             raise ValueError(f"Unsupported routed_query_memory={self.routed_query_memory!r}")
-        if self.document_index not in {"linear", "vamana", "vamana_catapults"}:
-            raise ValueError(f"Unsupported document_index={self.document_index!r}")
-        if self.document_index == "vamana_catapults" and self.execution_mode == "epoch_parallel":
-            # Searches cache catapults in the index; forked workers would drop them.
-            raise ValueError("document_index='vamana_catapults' requires execution_mode='sequential'")
         if self.local_hit_mode not in {"id", "search"}:
             raise ValueError(f"Unsupported local_hit_mode={self.local_hit_mode!r}")
         if self.local_search_k < 1:
             raise ValueError("local_search_k must be >= 1")
         if self.local_hit_mode == "search":
             if self.execution_mode == "epoch_parallel":
-                # Forked workers bypass _query_peer and would drop start-key cache updates.
+                # Forked workers bypass _query_peer, which runs the local search.
                 raise ValueError("local_hit_mode='search' requires execution_mode='sequential'")
             if self.selection_mode == "random_walk":
                 # Random-walk probes check owned-doc ids and may hold no vectors.
@@ -144,16 +123,6 @@ class SimulationConfig:
             raise ValueError("advertisement_refresh_fraction must be >= 0")
         if self.advertisement_kmeans_iters < 1:
             raise ValueError("advertisement_kmeans_iters must be >= 1")
-        if self.start_key_cache not in {"none", "catapult_buckets", "per_peer", "per_peer_nearest"}:
-            raise ValueError(f"Unsupported start_key_cache={self.start_key_cache!r}")
-        if self.start_key_cache != "none" and self.local_hit_mode != "search":
-            raise ValueError("start_key_cache requires local_hit_mode='search'")
-        if self.start_key_record_k is not None and self.start_key_record_k < 1:
-            raise ValueError("start_key_record_k must be >= 1")
-        if self.start_key_max_keys is not None and self.start_key_max_keys < 1:
-            raise ValueError("start_key_max_keys must be >= 1")
-        if self.graph_beam_width < 1:
-            raise ValueError("graph_beam_width must be >= 1")
 
 
 @dataclass(frozen=True, slots=True)
@@ -201,11 +170,6 @@ class EmbeddingLookup:
     def get_by_index(self, idx: int) -> np.ndarray:
         return np.asarray(self.embeddings[idx], dtype=np.float32)
 
-    def key_at(self, idx: int) -> str:
-        """Inverse of :meth:`index_of`."""
-
-        return str(self.keys[idx])
-
     def __contains__(self, key: str) -> bool:
         return key in self.index
 
@@ -213,7 +177,6 @@ class EmbeddingLookup:
 class ZeroRAGNetwork:
     PROGRESS_LOG_INTERVAL = 5_000
     _ROUTED_QUERY_MEMORY_LSH_STREAM = 0
-    _START_KEY_CACHE_LSH_STREAM = 1
 
     def __init__(
         self,
@@ -227,8 +190,6 @@ class ZeroRAGNetwork:
         self.doc_lookup = doc_lookup
         self.config = config
         self.rng = np.random.default_rng(config.random_seed)
-        # Graph build/update comparisons spent by seed_peer_docs (see graph_maintenance_stats).
-        self.seeding_graph_comparisons = 0
         # LSH bucket traffic per bucketed structure (see src/bucket_usage.py):
         # network-wide lookups per bucket, and their spread every metrics_window events.
         self._bucket_lookups: dict[str, np.ndarray] = {}
@@ -251,8 +212,6 @@ class ZeroRAGNetwork:
                 max_routed_queries=config.max_routed_queries,
                 max_owned_docs=config.max_owned_docs,
                 routed_query_memory=self._new_routed_query_memory(peer_id),
-                owned_doc_catalog=self._new_document_index(),
-                start_key_cache=self._new_start_key_cache(peer_id),
                 advertisements=self._new_advertisements(peer_id),
             )
             if (
@@ -384,61 +343,6 @@ class ZeroRAGNetwork:
             ),
         )
 
-    def _new_document_index(self) -> DocumentIndex:
-        """Build a peer's owned-document index."""
-
-        if self.config.document_index == "linear":
-            return DocumentCatalog()
-        from src.catapult_document_index import CatapultGraphDocumentIndex
-
-        index = CatapultGraphDocumentIndex(
-            catapults_enabled=self.config.document_index == "vamana_catapults",
-            search_beam_width=self.config.graph_beam_width,
-        )
-        if index.catapults_enabled:
-            index.bucket_traffic = self._new_bucket_traffic("local_catapults", 2**index.num_hash)
-        return index
-
-    def _new_start_key_cache(self, peer_id: int) -> StartKeyCache | None:
-        """Build a peer's start-key cache; ``None`` sends no start keys."""
-
-        if self.config.start_key_cache == "none":
-            return None
-        record_k = self.config.start_key_record_k or self.config.local_search_k
-        if self.config.start_key_cache == "per_peer":
-            from src.per_peer_start_key_cache import PerPeerStartKeyCache
-
-            return PerPeerStartKeyCache(
-                record_k=record_k,
-                max_keys=self.config.start_key_max_keys,
-                capacity=self.config.start_key_bucket_capacity,
-            )
-        if self.config.start_key_cache == "per_peer_nearest":
-            from src.per_peer_start_key_cache import NearestPerPeerStartKeyCache
-
-            return NearestPerPeerStartKeyCache(
-                doc_index_of=self.doc_lookup.index_of,
-                doc_embeddings=self.doc_lookup.embeddings,
-                record_k=record_k,
-                max_keys=self.config.start_key_max_keys,
-                capacity=self.config.start_key_bucket_capacity,
-            )
-        from src.catapult_start_key_cache import CatapultStartKeyCache
-
-        return CatapultStartKeyCache(
-            dim=int(self.query_lookup.embeddings.shape[1]),
-            doc_index_of=self.doc_lookup.index_of,
-            doc_id_at=self.doc_lookup.key_at,
-            record_k=record_k,
-            max_keys=self.config.start_key_max_keys,
-            num_hash=self.config.start_key_num_hash,
-            bucket_capacity=self.config.start_key_bucket_capacity,
-            seed=self._lsh_seed(peer_id, self._START_KEY_CACHE_LSH_STREAM),
-            bucket_traffic=self._new_bucket_traffic(
-                "start_key_cache", 2**self.config.start_key_num_hash
-            ),
-        )
-
     def _new_bucket_traffic(self, kind: str, num_buckets: int):
         from src.bucket_usage import BucketTraffic
 
@@ -550,8 +454,6 @@ class ZeroRAGNetwork:
             self._snapshot_bucket_windows()  # the last window, full or partial
         structures = {
             "routed_query_memory": lambda peer: peer.routed_query_memory,
-            "start_key_cache": lambda peer: peer.start_key_cache,
-            "local_catapults": lambda peer: peer.owned_doc_catalog,
         }
         stats: dict[str, object] = {}
         for kind, shared in self._bucket_lookups.items():
@@ -600,37 +502,6 @@ class ZeroRAGNetwork:
             "advertised_docs_max": int(advertised.max()),
         }
 
-    def _graph_indexes(self) -> list:
-        return [
-            peer.owned_doc_catalog
-            for peer in self.peers.values()
-            if hasattr(peer.owned_doc_catalog, "build_comparisons")
-        ]
-
-    def _total_graph_maintenance(self) -> int:
-        return int(sum(index.maintenance_comparisons for index in self._graph_indexes()))
-
-    def graph_maintenance_stats(self) -> dict[str, int] | None:
-        """Graph build/update comparisons summed over peers; None without graph indexes.
-
-        ``seeding_comparisons`` is the startup cost of loading the seeded docs;
-        ``run_comparisons`` is everything after (stored search results, churn
-        replacements, ownership injections). Per-query charges are in the query log.
-        """
-        indexes = self._graph_indexes()
-        if not indexes:
-            return None
-        total = self._total_graph_maintenance()
-        seeding = min(self.seeding_graph_comparisons, total)
-        return {
-            "peers_with_graph": sum(1 for index in indexes if index.graph is not None),
-            "seeding_comparisons": seeding,
-            "run_comparisons": total - seeding,
-            "build_comparisons": int(sum(index.build_comparisons for index in indexes)),
-            "update_comparisons": int(sum(index.update_comparisons for index in indexes)),
-            "consolidations": int(sum(index.consolidations for index in indexes)),
-        }
-
     def add_peer(self, peer_id: int) -> Peer:
         peer = self.peers.get(peer_id)
         if peer is None:
@@ -640,8 +511,6 @@ class ZeroRAGNetwork:
                 max_routed_queries=self.config.max_routed_queries,
                 max_owned_docs=self.config.max_owned_docs,
                 routed_query_memory=self._new_routed_query_memory(peer_id),
-                owned_doc_catalog=self._new_document_index(),
-                start_key_cache=self._new_start_key_cache(peer_id),
                 advertisements=self._new_advertisements(peer_id),
             )
             self.peers[peer_id] = peer
@@ -787,9 +656,6 @@ class ZeroRAGNetwork:
 
         self._invalidate_availability_cache()
         self.build_advertisements()
-        # Graph work spent loading the seeded docs (a build at graph_min_size docs,
-        # then one upsert per further doc): startup cost, charged to no query.
-        self.seeding_graph_comparisons = self._total_graph_maintenance()
         return {
             "seeded_peer_count": seeded_peer_count,
             "seeded_doc_assignments": seeded_doc_assignments,
@@ -918,19 +784,7 @@ class ZeroRAGNetwork:
         )
         allow_local_hit = peer_id != original_peer_id
         searches = allow_local_hit and self.config.local_hit_mode == "search"
-        # The originating peer seeds the search from what this peer returned before.
-        cache = self.peers[original_peer_id].start_key_cache if searches else None
-        start_keys = (
-            cache.start_keys(query_embedding, peer_id, comparison_counts=comparison_counts)
-            if cache is not None
-            else None
-        )
-        if cache is not None and comparison_counts is not None:
-            comparison_counts.start_key_lookups += 1
-            if start_keys:
-                comparison_counts.start_key_hits += 1
-                comparison_counts.start_keys_sent += len(start_keys)
-        response = self.peers[peer_id].respond_to_query(
+        return self.peers[peer_id].respond_to_query(
             query_embedding=query_embedding,
             query_index=query_index,
             target_doc_id=target_doc_id,
@@ -944,13 +798,7 @@ class ZeroRAGNetwork:
             comparison_counts=comparison_counts,
             relevant_doc_ids=relevant_doc_ids,
             local_search_k=self.config.local_search_k if searches else None,
-            start_keys=start_keys,
         )
-        if start_keys and comparison_counts is not None:
-            comparison_counts.start_keys_in_results += len(
-                set(start_keys).intersection(response.searched_doc_ids)
-            )
-        return response
 
     def _run_random_user_probe(
         self,
@@ -1167,10 +1015,6 @@ class ZeroRAGNetwork:
                     query_peer=query_peer,
                     stop_on_found=self.config.search_budget == "until_found",
                 )
-            start_key_cache = self.peers[event.user_id].start_key_cache
-            if self.config.local_hit_mode == "search" and start_key_cache is not None:
-                # Only the query's final results, not every peer's response.
-                start_key_cache.record(query_embedding, search_result.ranked_results)
         if self.config.profile_search:
             elapsed = time.perf_counter() - search_started_at
             self.search_profile["executed_queries"] += 1
@@ -1189,15 +1033,9 @@ class ZeroRAGNetwork:
             queried_peer_ids=search_result.queried_peer_ids,
             ranked_holders=ranked_holders,
         )
-        graph_update_comparisons = 0
         if not is_multi_relevant and search_result.result_symbol == "+":
             # Successful retrieval is the only path by which a queried doc spreads.
-            # Stored before logging so the graph work it causes is charged to this
-            # query; it does not depend on the overlay update below.
-            querier_index = self.peers[event.user_id].owned_doc_catalog
-            before = querier_index.maintenance_comparisons
             self._store_clicked_doc(event.user_id, event.clicked_doc_id)
-            graph_update_comparisons = querier_index.maintenance_comparisons - before
 
         metrics.log_query(
             QueryLog(
@@ -1216,20 +1054,11 @@ class ZeroRAGNetwork:
                 routed_query_memory_comparisons=(
                     comparison_counts.routed_query_memory_comparisons
                 ),
-                start_key_cache_comparisons=comparison_counts.start_key_cache_comparisons,
                 total_vector_comparisons=comparison_counts.total_vector_comparisons,
                 routed_query_memory_hash_dot_products=(
                     comparison_counts.routed_query_memory_hash_dot_products
                 ),
-                start_key_cache_hash_dot_products=(
-                    comparison_counts.start_key_cache_hash_dot_products
-                ),
-                document_index_hash_dot_products=(
-                    comparison_counts.document_index_hash_dot_products
-                ),
                 total_hash_dot_products=comparison_counts.total_hash_dot_products,
-                graph_update_comparisons=graph_update_comparisons,
-                **{name: getattr(comparison_counts, name) for name in USAGE_FIELDS},
                 **{name: getattr(comparison_counts, name) for name in CONCENTRATION_FIELDS},
                 **{name: list(getattr(comparison_counts, name)) for name in RANK_FIELDS},
                 relevant_doc_count=len(relevant_doc_ids) if is_multi_relevant else 0,
