@@ -689,17 +689,6 @@ def main() -> None:
         help="Routed queries kept per bucket (LRU) for catapult_buckets",
     )
     parser.add_argument(
-        "--document-index",
-        choices=("linear", "vamana", "vamana_catapults"),
-        default="linear",
-        help=(
-            "How peers find their owned document closest to a query: exact scan "
-            "('linear'), a Vamana graph ('vamana'), or a Vamana graph with "
-            "Catapult starting points ('vamana_catapults', sequential only). "
-            "Both graph options need catapultpy"
-        ),
-    )
-    parser.add_argument(
         "--search-budget",
         choices=("until_found", "full"),
         default="until_found",
@@ -724,60 +713,6 @@ def main() -> None:
         type=int,
         default=10,
         help="Docs each queried peer returns from its local search with --local-hit-mode search",
-    )
-    parser.add_argument(
-        "--start-key-cache",
-        choices=("none", "catapult_buckets", "per_peer", "per_peer_nearest"),
-        default="none",
-        help=(
-            "Per-peer cache of other peers' search results, sent back to them as "
-            "search starting points: off ('none'), Catapult LSH buckets keyed by "
-            "query ('catapult_buckets', needs catapultpy), the docs most recently "
-            "returned by the queried peer ('per_peer'), or those of its returned docs "
-            "closest to the query ('per_peer_nearest'); needs --local-hit-mode search"
-        ),
-    )
-    parser.add_argument(
-        "--start-key-num-hash",
-        type=int,
-        default=8,
-        help="LSH bits for the start-key cache (2**n buckets per peer)",
-    )
-    parser.add_argument(
-        "--start-key-bucket-capacity",
-        type=int,
-        default=100,
-        help=(
-            "(peer, doc) pairs kept per start-key cache bucket with catapult_buckets, "
-            "or per peer with per_peer (LRU)"
-        ),
-    )
-    parser.add_argument(
-        "--start-key-record-k",
-        type=int,
-        default=None,
-        help=(
-            "Final results of a query (closest docs over all peers searched) recorded "
-            "in the start-key cache (default: --local-search-k)"
-        ),
-    )
-    parser.add_argument(
-        "--start-key-max-keys",
-        type=int,
-        default=None,
-        help=(
-            "Most recent start keys sent per query; each costs the queried peer one "
-            "distance computation (default: --start-key-record-k)"
-        ),
-    )
-    parser.add_argument(
-        "--graph-beam-width",
-        type=int,
-        default=8,
-        help=(
-            "Beam width of vamana/vamana_catapults document searches; top-k hop "
-            "searches use at least --local-search-k"
-        ),
     )
     parser.add_argument(
         "--routing-mode",
@@ -1177,16 +1112,9 @@ def main() -> None:
         routed_query_memory=args.routed_query_memory,
         catapult_num_hash=args.catapult_num_hash,
         catapult_bucket_capacity=args.catapult_bucket_capacity,
-        document_index=args.document_index,
         search_budget=args.search_budget,
         local_hit_mode=args.local_hit_mode,
         local_search_k=args.local_search_k,
-        start_key_cache=args.start_key_cache,
-        start_key_num_hash=args.start_key_num_hash,
-        start_key_bucket_capacity=args.start_key_bucket_capacity,
-        start_key_record_k=args.start_key_record_k,
-        start_key_max_keys=args.start_key_max_keys,
-        graph_beam_width=args.graph_beam_width,
         routing_mode=args.routing_mode,
         topology_mode=args.topology_mode,
         selection_mode=args.selection_mode,
@@ -1379,16 +1307,9 @@ def main() -> None:
             "routed_query_memory": config.routed_query_memory,
             "catapult_num_hash": config.catapult_num_hash,
             "catapult_bucket_capacity": config.catapult_bucket_capacity,
-            "document_index": config.document_index,
             "search_budget": config.search_budget,
             "local_hit_mode": config.local_hit_mode,
             "local_search_k": config.local_search_k,
-            "start_key_cache": config.start_key_cache,
-            "start_key_num_hash": config.start_key_num_hash,
-            "start_key_bucket_capacity": config.start_key_bucket_capacity,
-            "start_key_record_k": config.start_key_record_k,
-            "start_key_max_keys": config.start_key_max_keys,
-            "graph_beam_width": config.graph_beam_width,
             "max_owned_docs": config.max_owned_docs,
             "profile_search": config.profile_search,
             "churn_mode": config.churn_mode,
@@ -1424,9 +1345,6 @@ def main() -> None:
     }
     if seeded_stats is not None:
         run_manifest["seeded_stats"] = seeded_stats
-    graph_maintenance_stats = network.graph_maintenance_stats()
-    if graph_maintenance_stats is not None:
-        run_manifest["graph_maintenance_stats"] = graph_maintenance_stats
     routed_query_memory_fill = network.routed_query_memory_fill_stats()
     if routed_query_memory_fill is not None:
         run_manifest["routed_query_memory_fill"] = routed_query_memory_fill

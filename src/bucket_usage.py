@@ -1,27 +1,10 @@
-"""How LSH bucket traffic spreads, for the three bucketed structures.
+"""How LSH bucket traffic spreads in the bucketed routed-query memory.
 
-Three per-peer structures hash queries into ``2**num_hash`` LSH buckets:
-
-* ``routed_query_memory`` (``--routed-query-memory catapult_buckets``),
-* ``start_key_cache`` (``--start-key-cache catapult_buckets``),
-* ``local_catapults`` (``--document-index vamana_catapults``).
-
-Each keeps a ``BucketTraffic``: lookups and insertions per bucket. Bucket sizes
-alone cannot show an overused bucket, since every bucket is capped and evicts
-its least recently used entry; traffic can. All peers share their hyperplanes
-(one seed per structure), so bucket ``i`` is the same region of query space on
-every peer and counts add up across peers.
-
-What counts as a lookup / insertion:
-
-* routed-query memory: one lookup per query a peer scores, one insertion per
-  query it remembers;
-* start-key cache: one lookup per peer the querier asks keys for, one
-  insertion per ``(peer, doc)`` pair it records;
-* local catapults: every graph search reads its bucket and caches its best
-  result there, so one lookup and one insertion per search. Finding the
-  bucket hashes the query once more (``VamanaIndex.bucket_of``), as
-  measurement only: it is not counted as cost.
+With ``--routed-query-memory catapult_buckets`` each peer hashes queries into
+``2**num_hash`` LSH buckets and keeps a ``BucketTraffic``: one lookup per query
+it scores, one insertion per query it remembers. Bucket sizes alone cannot show
+an overused bucket, since every bucket is capped and evicts its least recently
+used entry; traffic can.
 
 ``BucketTraffic`` optionally also adds lookups to a network-wide array, which
 ``ZeroRAGNetwork`` snapshots every ``metrics_window`` events to show how the
@@ -60,8 +43,8 @@ class BucketTraffic:
         if self._shared_lookups is not None:
             self._shared_lookups[signature] += 1
 
-    def insert(self, signature: int, count: int = 1) -> None:
-        self._counts("inserts")[signature] += count
+    def insert(self, signature: int) -> None:
+        self._counts("inserts")[signature] += 1
 
 
 def distribution_summary(counts: np.ndarray) -> dict[str, float | int | None]:
