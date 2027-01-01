@@ -8,9 +8,20 @@ Three per-peer structures hash queries into ``2**num_hash`` LSH buckets:
 
 Each keeps a ``BucketTraffic``: lookups and insertions per bucket. Bucket sizes
 alone cannot show an overused bucket, since every bucket is capped and evicts
-its least recently used entry; traffic can. All peers share their hyperplanes
-(one seed per structure), so bucket ``i`` is the same region of query space on
-every peer and counts add up across peers.
+its least recently used entry; traffic can.
+
+Whether bucket ``i`` means the same thing on every peer depends on the structure:
+
+* local catapults: every peer's graph hashes with the same seed (the
+  ``CatapultGraphDocumentIndex`` default), so bucket ``i`` is the same region
+  of query space on every peer and per-bucket counts add up across peers;
+* routed-query memory and start-key cache: each peer draws its own
+  hyperplanes (``ZeroRAGNetwork._lsh_seed``, seeded by peer id), so bucket
+  ``i`` is a different region on each peer. Their per-peer spread
+  (``per_peer_lookups``) is meaningful, but the network-wide ``per_bucket``
+  arrays and window snapshots add up unrelated regions: read their spread as
+  load balance across bucket indices, not as traffic to one part of query
+  space.
 
 What counts as a lookup / insertion:
 
