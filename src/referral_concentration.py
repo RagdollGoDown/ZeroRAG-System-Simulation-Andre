@@ -21,7 +21,7 @@ walk wrapper, so their walk-level counters stay 0):
 
 Both live on ``VectorComparisonCounts`` and
 reach ``QueryLog`` / ``MetricsTracker`` by name through
-``src.metrics.CONCENTRATION_FIELDS``, like the usage counters.
+``src.metrics.CONCENTRATION_FIELDS``.
 """
 
 from __future__ import annotations

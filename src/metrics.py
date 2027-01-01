@@ -5,23 +5,8 @@ from dataclasses import asdict, dataclass, field
 from pathlib import Path
 from typing import TextIO
 
-# QueryLog usage counters, copied from VectorComparisonCounts by name.
-USAGE_FIELDS = (
-    "local_graph_searches",
-    "local_graph_searches_used_catapults",
-    "start_key_lookups",
-    "start_key_hits",
-    "start_keys_sent",
-    "start_keys_in_results",
-)
-# Usage rates reported per window and per run: name -> (numerator, denominator).
-USAGE_RATES = {
-    "local_catapult_usage_rate": ("local_graph_searches_used_catapults", "local_graph_searches"),
-    "start_key_hit_rate": ("start_key_hits", "start_key_lookups"),
-    "start_key_result_rate": ("start_keys_in_results", "start_keys_sent"),
-}
 # QueryLog referral-concentration counters (see src/referral_concentration.py),
-# copied from VectorComparisonCounts by name like USAGE_FIELDS.
+# copied from VectorComparisonCounts by name.
 CONCENTRATION_FIELDS = (
     "referral_responses",
     "referrals_returned",
@@ -35,7 +20,7 @@ CONCENTRATION_FIELDS = (
     "relevant_holders",
     "relevant_holders_reached",
 )
-# Concentration rates, reported like USAGE_RATES: name -> (numerator, denominator).
+# Concentration rates reported per window and per run: name -> (numerator, denominator).
 CONCENTRATION_RATES = {
     # Share of returned referrals that came from the routed-query memory.
     "routed_query_referral_share": ("routed_query_referrals", "referrals_returned"),
@@ -51,7 +36,6 @@ CONCENTRATION_RATES = {
     # Peers holding a relevant doc that the walk queried.
     "relevant_holder_coverage": ("relevant_holders_reached", "relevant_holders"),
 }
-RATES = {**USAGE_RATES, **CONCENTRATION_RATES}
 # Per-rank counters: lists indexed by relevant-doc rank (0 = most similar to
 # the query), summed position by position across queries.
 RANK_FIELDS = (
@@ -92,11 +76,11 @@ def _rank_summary(sums: dict[str, list[int]], prefix: str) -> dict[str, list]:
     }
 
 
-def _usage_rates(sums: dict[str, int], prefix: str) -> dict[str, float | None]:
+def _concentration_rates(sums: dict[str, int], prefix: str) -> dict[str, float | None]:
     """Ratios of summed counters; None when the denominator is 0 (nothing to rate)."""
     return {
         f"{prefix}{name}": (sums[numerator] / sums[denominator] if sums[denominator] else None)
-        for name, (numerator, denominator) in RATES.items()
+        for name, (numerator, denominator) in CONCENTRATION_RATES.items()
     }
 
 
@@ -113,23 +97,10 @@ class QueryLog:
     local_doc_vector_comparisons: int = 0
     neighbor_doc_vector_comparisons: int = 0
     routed_query_memory_comparisons: int = 0
-    start_key_cache_comparisons: int = 0
     total_vector_comparisons: int = 0
     # LSH hashing cost in dot products, not part of total_vector_comparisons.
     routed_query_memory_hash_dot_products: int = 0
-    start_key_cache_hash_dot_products: int = 0
-    document_index_hash_dot_products: int = 0
     total_hash_dot_products: int = 0
-    # Graph build/upsert/consolidate comparisons caused by this query (storing a
-    # found doc), not part of total_vector_comparisons. Startup builds are per run.
-    graph_update_comparisons: int = 0
-    # Catapult / start-key usage (see VectorComparisonCounts), not vector work.
-    local_graph_searches: int = 0
-    local_graph_searches_used_catapults: int = 0
-    start_key_lookups: int = 0
-    start_key_hits: int = 0
-    start_keys_sent: int = 0
-    start_keys_in_results: int = 0
     # Referral concentration (see src/referral_concentration.py), not vector work.
     referral_responses: int = 0
     referrals_returned: int = 0
@@ -159,20 +130,13 @@ class QueryLog:
 class MetricsTracker:
     QUERY_LOG_MODES = {"full", "window", "none"}
     # Averaged per executed query as avg_<field> (window) / overall_avg_<field>.
-    # Hashing costs, plus start-key cache comparisons (zero unless per_peer_nearest).
     HASH_FIELDS = (
-        "start_key_cache_comparisons",
         "routed_query_memory_hash_dot_products",
-        "start_key_cache_hash_dot_products",
-        "document_index_hash_dot_products",
         "total_hash_dot_products",
     )
     # Tracked per query, averaged, and kept out of total_vector_comparisons:
-    # hashing and graph-update costs, catapult / start-key usage counts, and
-    # referral-concentration counts.
-    SEPARATE_COST_FIELDS = (
-        HASH_FIELDS + ("graph_update_comparisons",) + USAGE_FIELDS + CONCENTRATION_FIELDS
-    )
+    # hashing costs and referral-concentration counts.
+    SEPARATE_COST_FIELDS = HASH_FIELDS + CONCENTRATION_FIELDS
 
     def __init__(
         self,
@@ -416,7 +380,7 @@ class MetricsTracker:
                 )
                 for name in self.SEPARATE_COST_FIELDS
             },
-            **_usage_rates(self.window_separate_costs, prefix=""),
+            **_concentration_rates(self.window_separate_costs, prefix=""),
             **_rank_summary(self.window_by_rank, prefix=""),
             "retrieval_recall": retrieval_recall,
             "available_relevant_doc_count": self.window_available_relevant_docs,
@@ -565,7 +529,7 @@ class MetricsTracker:
                 )
                 for name in self.SEPARATE_COST_FIELDS
             },
-            **_usage_rates(self.total_separate_costs, prefix="overall_"),
+            **_concentration_rates(self.total_separate_costs, prefix="overall_"),
             **_rank_summary(self.total_by_rank, prefix="overall_"),
             "overall_retrieval_recall": overall_retrieval_recall,
             "total_available_relevant_doc_count": self.total_available_relevant_docs,

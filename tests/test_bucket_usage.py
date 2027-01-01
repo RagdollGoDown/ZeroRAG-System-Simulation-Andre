@@ -66,9 +66,9 @@ class BucketTrafficTests(unittest.TestCase):
         self.assertIsNone(traffic.lookups)  # allocated on first use
         traffic.lookup(1)
         traffic.lookup(1)
-        traffic.insert(2, count=3)
+        traffic.insert(2)
         self.assertEqual(traffic.lookups.tolist(), [0, 2, 0, 0])
-        self.assertEqual(traffic.inserts.tolist(), [0, 0, 3, 0])
+        self.assertEqual(traffic.inserts.tolist(), [0, 0, 1, 0])
         self.assertEqual(shared.tolist(), [0, 2, 0, 0])
 
     def test_structure_summary_adds_up_peers(self) -> None:
@@ -113,49 +113,6 @@ class StructureTrafficTests(unittest.TestCase):
         self.assertEqual(sum(memory.bucket_sizes()), 10)
         self.assertEqual(memory.bucket_sizes(), traffic.inserts.tolist())  # no eviction yet
 
-    def test_start_key_cache_counts_recorded_pairs(self) -> None:
-        from src.catapult_start_key_cache import CatapultStartKeyCache
-
-        doc_ids = [f"doc_{row}" for row in range(5)]
-        traffic = BucketTraffic(16)
-        cache = CatapultStartKeyCache(
-            dim=DIM, doc_index_of=doc_ids.index, doc_id_at=doc_ids.__getitem__, record_k=3,
-            num_hash=4, bucket_traffic=traffic,
-        )
-        cache.record(self.queries[0], [(7, "doc_0"), (7, "doc_1"), (8, "doc_2"), (9, "doc_3")])
-        cache.start_keys(self.queries[0], 7)
-        cache.start_keys(self.queries[1], 7)
-        self.assertEqual(int(traffic.inserts.sum()), 3)  # record_k pairs kept
-        self.assertEqual(int(traffic.lookups.sum()), 2)
-        self.assertEqual(sum(cache.bucket_sizes()), 3)
-
-    def test_graph_catapults_count_one_lookup_and_insert_per_search(self) -> None:
-        from src.catapult_document_index import CatapultGraphDocumentIndex
-
-        traffic = BucketTraffic(2**8)
-        index = CatapultGraphDocumentIndex(catapults_enabled=True, bucket_traffic=traffic)
-        for row, vector in enumerate(_unit_rows(self.rng, 80)):
-            index.upsert(f"doc_{row}", vector)
-        for query in self.queries[:5]:
-            index.top_k(query, k=3)
-        index.best_referral(peer_id=0, query_embedding=self.queries[5], source="replica")
-        self.assertEqual(int(traffic.lookups.sum()), 6)
-        self.assertEqual(int(traffic.inserts.sum()), 6)
-        signature = index.graph.bucket_of(self.queries[0])
-        self.assertGreaterEqual(traffic.lookups[signature], 1)
-        self.assertEqual(sum(index.bucket_sizes()), 6)  # 6 distinct queries, distinct bests
-
-    def test_graph_without_catapults_counts_nothing(self) -> None:
-        from src.catapult_document_index import CatapultGraphDocumentIndex
-
-        traffic = BucketTraffic(2**8)
-        index = CatapultGraphDocumentIndex(catapults_enabled=False, bucket_traffic=traffic)
-        for row, vector in enumerate(_unit_rows(self.rng, 80)):
-            index.upsert(f"doc_{row}", vector)
-        index.top_k(self.queries[0], k=3)
-        self.assertIsNone(traffic.lookups)
-        self.assertEqual(index.bucket_sizes(), [])
-
 
 @unittest.skipIf(catapultpy is None, "catapultpy bindings not built")
 class NetworkBucketUsageTests(unittest.TestCase):
@@ -190,13 +147,8 @@ class NetworkBucketUsageTests(unittest.TestCase):
         network.add_connection(self.ORIGIN, self.HOLDER)
         return network
 
-    def test_lsh_seeds_are_stable_per_peer_and_structure_without_advancing_rng(self) -> None:
-        network = self.network(
-            random_seed=7,
-            routed_query_memory="catapult_buckets",
-            start_key_cache="catapult_buckets",
-            local_hit_mode="search",
-        )
+    def test_lsh_seeds_are_stable_per_peer_without_advancing_rng(self) -> None:
+        network = self.network(random_seed=7, routed_query_memory="catapult_buckets")
         baseline = self.network(random_seed=7)
         self.assertEqual(
             network.rng.bit_generator.state,
@@ -217,10 +169,6 @@ class NetworkBucketUsageTests(unittest.TestCase):
             memory_seed,
             network._lsh_seed(self.HOLDER, network._ROUTED_QUERY_MEMORY_LSH_STREAM),
         )
-        self.assertNotEqual(
-            memory_seed,
-            network._lsh_seed(self.ORIGIN, network._START_KEY_CACHE_LSH_STREAM),
-        )
         self.assertEqual(rng_state, network.rng.bit_generator.state)
 
         network.add_peer(max(self.ORIGIN, self.HOLDER) + 1)
@@ -238,7 +186,7 @@ class NetworkBucketUsageTests(unittest.TestCase):
                 metrics,
             )
 
-    def test_without_bucketed_structures_nothing_is_reported(self) -> None:
+    def test_without_bucketed_memory_nothing_is_reported(self) -> None:
         network = self.network()
         self.run_events(network, 2)
         self.assertIsNone(network.bucket_usage_stats())
